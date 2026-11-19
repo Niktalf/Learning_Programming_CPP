@@ -156,6 +156,8 @@ TEST(Kafka, FullQueueLosesEventsButKeepsTasks) {
     for (int i = 0; i < 10; ++i) {
         ASSERT_TRUE(run(service, "SUBMIT build make"));   // клиенту не отказывают
     }
+    // Этап 12: события уходят издателю из своего потока — дождаться его.
+    service.wait_published();
     EXPECT_EQ(service.lost_events(), 7u);
     EXPECT_EQ(taskq::handle(service, "STATUS 10").text, "pending in build");
 }

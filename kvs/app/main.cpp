@@ -46,6 +46,9 @@ void print_help() {
   TTL <key>                  seconds left; -1 no expiry, -2 no key
   COMPACT                    remove expired keys now, in the background
   COMPACTION                 state of the last COMPACT
+  STATS                      operations, GET hits and misses, keys expired by TTL
+  CONFIG GET                 current settings
+  CONFIG SET <name> <value>  max-value, keys-limit or sweep-ms
   DEMO                       capture by reference vs by value
   HELP / QUIT
 )");
@@ -191,7 +194,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::println("KVS, stage 11, engine {}, {} shards, {} threads", server->store().engine_name(),
+    std::println("KVS, stage 12, engine {}, {} shards, {} threads", server->store().engine_name(),
                  server->store().shard_count(), arguments->threads);
     if (options->events) {
         std::println("events: {} on {}", options->events->topic, options->events->brokers);

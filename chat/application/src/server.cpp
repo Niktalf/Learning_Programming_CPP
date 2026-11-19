@@ -24,6 +24,7 @@ Server::Server(ChatStore store, std::unique_ptr<ILogSink> log, std::unique_ptr<I
     : chat_(std::move(store)), log_(std::move(log)), events_(std::move(events)), archive_(std::move(archive)) {
     // Потоков ещё нет: сервер виден только этому конструктору.
     chat_.record_events(events_ != nullptr);
+    start_delivery();
 }
 
 Server::Server(std::vector<ChatStore> shards, ChatStore registry, std::unique_ptr<ILogSink> log,
@@ -31,6 +32,7 @@ Server::Server(std::vector<ChatStore> shards, ChatStore registry, std::unique_pt
     : chat_(std::move(shards), std::move(registry)), log_(std::move(log)), events_(std::move(events)),
       archive_(std::move(archive)) {
     chat_.record_events(events_ != nullptr);
+    start_delivery();
 }
 
 // Сначала остановить потоки — сборщик и выгрузки, — потом разрушать
@@ -46,12 +48,73 @@ Server::~Server() {
         const std::lock_guard lock(archive_mutex_);
         finishing.swap(archivers_);
     }
+    finishing.clear();
+    // Этап 12: последним — поток доставки. Ставить в очередь больше некому;
+    // он раскладывает оставшееся и выходит.
+    delivery_.request_stop();
+    outbox_ready_.release();
+    delivery_.join();
+}
+
+// Этап 12: поток доставки — единственный потребитель очереди исходящих.
+void Server::start_delivery() {
+    delivery_ = std::jthread([this](std::stop_token stop) {
+        while (true) {
+            // Разрешение семафора — одно на поставленную строку и одно на
+            // выход. Строку кладут в очередь до release, так что за
+            // разрешением строки она в очереди уже есть.
+            outbox_ready_.acquire();
+            if (std::optional<Delivery> item = outbox_.pop()) {
+                if (const std::shared_ptr<User> user = item->to.lock(); user && user->connected()) {
+                    try {
+                        user->deliver(std::move(item->line));
+                        runtime_.metrics.delivered.fetch_add(1, std::memory_order_relaxed);
+                    } catch (...) {
+                        ++dropped_;   // памяти не хватило на строку во входящих
+                    }
+                }
+                // release: wait_delivered, увидевший новое значение, видит и
+                // входящие, в которые строку положили.
+                handed_.fetch_add(1, std::memory_order_release);
+                continue;
+            }
+            if (stop.stop_requested()) {
+                return;   // разрешение на выход, и очередь пуста
+            }
+        }
+    });
+}
+
+// Под замком шарда комнаты: только постановка в очередь без блокировок, ни
+// одного ожидания. Очередь полна — строка теряется, отправитель об этом не
+// узнаёт: сообщение уже в истории комнаты, и получатель увидит его в /history.
+void Server::deliver(const std::vector<std::shared_ptr<User>>& recipients, const std::string& line) {
+    for (const std::shared_ptr<User>& user : recipients) {
+        Delivery item{user, line};
+        if (!outbox_.push(item)) {
+            ++dropped_;
+            continue;
+        }
+        // relaxed: queued_ только считает; строку публикует сама очередь
+        // (release в её push).
+        queued_.fetch_add(1, std::memory_order_relaxed);
+        outbox_ready_.release();
+    }
+}
+
+void Server::wait_delivered() const noexcept {
+    const std::uint64_t target = queued_.load(std::memory_order_relaxed);
+    while (handed_.load(std::memory_order_acquire) < target) {
+        std::this_thread::yield();
+    }
 }
 
 Session Server::login(std::string nick) {
     // Занятый ник — NicknameTakenError. Сессия получает пользователя сразу:
     // дальше реестр ей не нужен (sharded_chat.hpp).
     std::shared_ptr<User> user = chat_.with_registry([&](ChatStore& registry) { return registry.register_user(nick); });
+    // Этап 12: relaxed — счётчик ничего не публикует (runtime.hpp).
+    runtime_.metrics.connections.fetch_add(1, std::memory_order_relaxed);
     return Session{std::move(nick), std::move(user)};
 }
 
@@ -68,7 +131,13 @@ void Server::logout(const Session& session) {
 // release_user выдаёт UserLeft за комнаты, где пользователь ещё числится, а
 // после depart он не числится нигде.
 void Server::disconnect(const std::shared_ptr<User>& user) {
-    user->disconnect();
+    // Этап 12: снять флаг и узнать, кто снял его первым, — одна операция.
+    // Выход и сборщик могут отключать одного пользователя одновременно;
+    // второй уходит здесь, и счётчик соединений не уменьшится дважды.
+    if (!user->disconnect()) {
+        return;
+    }
+    runtime_.metrics.connections.fetch_sub(1, std::memory_order_relaxed);
     chat_.for_each_shard([&](std::size_t, ChatStore& shard) {
         shard.depart(user);
         publish_events(shard);
@@ -91,7 +160,7 @@ Response Server::handle(Session& session, std::string line) {
         // Этап 11: команда получает шарды и крючок фиксации. Журнал и
         // события — в publish и journal, под замком шарда, пока порядок
         // сообщений ещё определён.
-        Context call(chat_, session, this, this);
+        Context call(chat_, session, this, this, &runtime_);
         return commands().bind(input.view())(call);
     } catch (...) {
         // catch (...) допустим только здесь, на самой внешней границе, и
@@ -162,13 +231,21 @@ std::optional<std::size_t> Server::sweep(std::chrono::steady_clock::duration tim
             ++dropped;
         }
     }
-    timed_out_.fetch_add(dropped);
+    runtime_.metrics.timed_out.fetch_add(dropped, std::memory_order_relaxed);
     return dropped;
 }
 
 void Server::start_sweeper(std::chrono::milliseconds period, std::chrono::steady_clock::duration timeout) {
+    // Этап 12: таймаут — поле конфигурации (/config set idle-timeout N).
+    // Сборщик читает его в начале каждого прохода: новое значение действует
+    // со следующего, 0 — проход никого не отключает.
+    const auto seconds = std::chrono::ceil<std::chrono::seconds>(timeout);
+    runtime_.config.update([seconds](RuntimeConfig& next) {
+        next.idle_timeout = seconds;
+        return true;
+    });
     // Присваивание jthread останавливает и дожидается прежнего сборщика.
-    sweeper_ = std::jthread([this, period, timeout](std::stop_token stop) {
+    sweeper_ = std::jthread([this, period](std::stop_token stop) {
         // Спит на условной переменной до таймаута или до запроса остановки —
         // что раньше. condition_variable_any::wait_for со stop_token (C++20)
         // будит ожидание по остановке сразу; со sleep_for и флагом остановка
@@ -181,7 +258,9 @@ void Server::start_sweeper(std::chrono::milliseconds period, std::chrono::steady
                 break;
             }
             lock.unlock();   // сборка идёт без этого мьютекса
-            static_cast<void>(sweep(timeout));
+            if (const std::chrono::seconds idle = runtime_.config.get().idle_timeout; idle.count() != 0) {
+                static_cast<void>(sweep(idle));
+            }
             lock.lock();
         }
     });

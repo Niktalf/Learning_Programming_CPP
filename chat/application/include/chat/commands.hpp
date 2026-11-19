@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "chat/runtime.hpp"
 #include "chat/chat_store.hpp"
 #include "chat/errors.hpp"
 #include "chat/sharded_chat.hpp"
@@ -39,6 +40,11 @@ public:
     virtual ~CommitHook() = default;
     virtual void publish(std::span<ChatStore* const> shards) = 0;
     virtual void journal(std::string_view record) = 0;
+    // Этап 12: доставить строку получателям — поставить в очередь исходящих.
+    // Вызывается под замком шарда комнаты: порядок постановки — порядок
+    // сообщений в комнате. Реализация обязана только ставить в очередь, без
+    // ожидания (Server::deliver).
+    virtual void deliver(const std::vector<std::shared_ptr<User>>& recipients, const std::string& line) = 0;
 
 protected:
     CommitHook() = default;
@@ -70,8 +76,11 @@ protected:
 // шарда, и после его работы под тем же замком уходят события.
 class Context {
 public:
-    Context(ShardedChat& shards, Session& caller, CommitHook* hook = nullptr, AdminPort* admin = nullptr) noexcept
-        : chat(shards), session(caller), hook_(hook), admin_(admin) {}
+    // Этап 12: runtime — метрики и конфигурация сервера; без сервера
+    // (execute в тестах) — пусто.
+    Context(ShardedChat& shards, Session& caller, CommitHook* hook = nullptr, AdminPort* admin = nullptr,
+            Runtime* runtime = nullptr) noexcept
+        : chat(shards), session(caller), hook_(hook), admin_(admin), runtime_(runtime) {}
 
     ShardedChat& chat;
     Session& session;
@@ -122,11 +131,27 @@ public:
         }
     }
 
+    // Доставка — изнутри on_room или on_rooms, под замком (CommitHook::deliver).
+    void deliver(const std::vector<std::shared_ptr<User>>& recipients, const std::string& line) {
+        if (hook_ != nullptr && !recipients.empty()) {
+            hook_->deliver(recipients, line);
+        }
+    }
+
     [[nodiscard]] AdminPort* admin() const noexcept { return admin_; }
+    [[nodiscard]] Runtime* runtime() const noexcept { return runtime_; }
+
+    // Текущая конфигурация: без сервера — значения по умолчанию. Команда
+    // читает её один раз и пользуется этой версией до конца.
+    [[nodiscard]] const RuntimeConfig& config() const noexcept {
+        static const RuntimeConfig defaults;
+        return runtime_ != nullptr ? runtime_->config.get() : defaults;
+    }
 
 private:
     CommitHook* hook_;
     AdminPort* admin_;
+    Runtime* runtime_;
 };
 
 // Этап 6: все команды чата — в одном реестре. Добавить команду — одна

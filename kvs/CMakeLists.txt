@@ -68,6 +68,7 @@ add_library(kvs_application
     application/src/server.cpp
     application/src/lexer.cpp
     application/src/commands.cpp
+    application/src/runtime.cpp
     application/src/reply.cpp)
 target_include_directories(kvs_application PUBLIC application/include)
 target_link_libraries(kvs_application PUBLIC kvs_domain PRIVATE kvs_warnings)
@@ -195,6 +196,12 @@ foreach(bench kvs_bench_lists kvs_bench_tables kvs_bench_engines kvs_bench_open 
     target_link_libraries(${bench} PRIVATE kvs_warnings)
 endforeach()
 
+# Этап 12: очередь без блокировок против мьютекса, спин против мьютекса
+# (docs/benchmarks.md).
+add_executable(kvs_bench_lockfree bench/bench_lockfree.cpp)
+target_include_directories(kvs_bench_lockfree PRIVATE bench)
+target_link_libraries(kvs_bench_lockfree PRIVATE kvs_core kvs_warnings)
+
 # Этап 11: масштабирование по потокам — global, shards и shared_mutex
 # (docs/benchmarks.md). Нужно ядро целиком: значение и движки.
 add_executable(kvs_bench_shards bench/bench_shards.cpp)
@@ -228,7 +235,9 @@ add_executable(kvs_concurrency_tests
     tests/concurrency/test_load.cpp
     tests/concurrency/test_pool.cpp
     tests/concurrency/test_sweeper.cpp
-    tests/concurrency/test_async_log.cpp)
+    tests/concurrency/test_async_log.cpp
+    tests/concurrency/test_lockfree.cpp
+    tests/concurrency/test_runtime.cpp)
 target_include_directories(kvs_concurrency_tests PRIVATE tests tests/concurrency)
 target_link_libraries(kvs_concurrency_tests PRIVATE kvs_core kvs_warnings GTest::gtest_main)
 
@@ -272,10 +281,10 @@ include(GoogleTest)
 gtest_discover_tests(kvs_tests)
 gtest_discover_tests(kvs_alloc_tests)
 gtest_discover_tests(kvs_integration_tests PROPERTIES LABELS integration)
-gtest_discover_tests(kvs_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
+gtest_discover_tests(kvs_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300 RUN_SERIAL TRUE)
 if(TARGET kvs_kafka_tests)
     gtest_discover_tests(kvs_kafka_tests PROPERTIES LABELS "integration\\;kafka" TIMEOUT 120
-                         DISCOVERY_TIMEOUT 30)
+                         RUN_SERIAL TRUE DISCOVERY_TIMEOUT 30)
 endif()
 
 # Этап 8: тот же набор тестов на каждом движке хранилища, без единой правки

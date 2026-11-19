@@ -49,6 +49,9 @@ void print_help() {
   PURGE <queue>                    cancel all pending tasks of a queue, in the background
   PURGED <queue>                   result of the last PURGE of the queue
   MOVE <id> <queue>                move a pending task to the end of another queue
+  STATS                            submitted, completed, failed, expired, active workers
+  CONFIG GET                       current settings
+  CONFIG SET <name> <value>        lease-timeout, max-body or attempts
   PEEK <queue>                     the task POLL would lease, without leasing
   INFO <id>                        when a waiting or leased task was submitted
   DEMO                             capture by reference vs by value
@@ -208,7 +211,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::println("TASKQ, stage 11, engine {}, {} shards, {} threads, lease {}s, attempts {}", service->engine_name(),
+    std::println("TASKQ, stage 12, engine {}, {} shards, {} threads, lease {}s, attempts {}", service->engine_name(),
                  service->shard_count(), arguments->threads, config.lease_timeout.count(), config.retry.attempts());
     if (config.events) {
         std::println("events: {} on {}", config.events->topic, config.events->brokers);

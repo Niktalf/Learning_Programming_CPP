@@ -30,6 +30,8 @@ const CommandRegistry<Service>& Service::commands() {
             .register_command("PURGE", &Service::purge)
             .register_command("PURGED", &Service::purged)
             .register_command("MOVE", &Service::move)
+            .register_command("STATS", &Service::stats)
+            .register_command("CONFIG", &Service::config)
             .register_command("PEEK", &Service::peek)
             .register_command("INFO", &Service::info);
         return table;

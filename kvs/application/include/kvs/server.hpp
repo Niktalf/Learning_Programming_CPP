@@ -17,6 +17,7 @@
 #include "kvs/events.hpp"
 #include "kvs/journal.hpp"
 #include "kvs/request_cache.hpp"
+#include "kvs/runtime.hpp"
 #include "kvs/sharded_store.hpp"
 #include "kvs/store.hpp"
 
@@ -106,6 +107,9 @@ public:
     // не закончилось; второе не запускается.
     [[nodiscard]] std::future<std::optional<std::size_t>> compact();
 
+    // Этап 12: метрики (STATS) и конфигурация (CONFIG).
+    [[nodiscard]] Runtime& runtime() noexcept { return runtime_; }
+
 private:
     ShardedStore store_;
     RequestCache cache_;
@@ -122,6 +126,8 @@ private:
     std::mutex events_mutex_;
 
     std::atomic<bool> sweeping_{false};   // Balking: идёт ли проход сборщика
+
+    Runtime runtime_;   // этап 12: метрики и конфигурация
 
     // Уплотнение по команде COMPACT: идёт ли оно и чем кончилось последнее
     // (внешний optional пуст — уплотнений ещё не было; внутренний — проход

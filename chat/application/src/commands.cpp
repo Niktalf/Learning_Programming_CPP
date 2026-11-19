@@ -106,12 +106,39 @@ void require_room(const ChatStore& store, std::string_view room) {
 // Этап 11: каждая команда в одной комнате — целиком под замком её шарда
 // (Context::on_room). Вход и уведомление о нём — одна секция: между ними
 // никто не напишет в комнату, и в истории уведомление стоит сразу за входом.
+//
+// Этап 12: создание комнаты — под пределом max-rooms. Счётчик комнат один на
+// все шарды, а шард у команды один: пересчитать комнаты других шардов значило
+// бы захватывать их под своим замком, в произвольном порядке. Поэтому место
+// под комнату занимается атомарно, fetch_add: два потока, создающие
+// последнюю разрешённую комнату одновременно, получат разные значения, и
+// второй откажется. Порядок relaxed: точность предела даёт неделимость
+// fetch_add, а не порядок памяти, — по счётчику никто не читает других
+// данных. Комнаты не удаляются, поэтому счётчик созданных — это и число
+// существующих.
 Response join(Context& call, RoomName room) {
     const std::shared_ptr<User>& user = call.user();
     const std::string nick = call.session.nick;
+    const std::size_t max_rooms = call.config().max_rooms;
+    Metrics* const metrics = call.runtime() != nullptr ? &call.runtime()->metrics : nullptr;
     return call.on_room(room.name, [&](ChatStore& shard) {
-        if (shard.join(room.name, user)) {
-            shard.post(room.name, notice(call.chat, nick, nick + " joined"));
+        const bool creates = !shard.contains(room.name);
+        if (creates && metrics != nullptr) {
+            const std::uint64_t taken = metrics->rooms.fetch_add(1, std::memory_order_relaxed);
+            if (max_rooms != 0 && taken >= max_rooms) {
+                metrics->rooms.fetch_sub(1, std::memory_order_relaxed);
+                throw ChatError(std::format("room limit reached: {}", max_rooms));
+            }
+        }
+        try {
+            if (shard.join(room.name, user)) {
+                shard.post(room.name, notice(call.chat, nick, nick + " joined"));
+            }
+        } catch (...) {
+            if (creates && metrics != nullptr && !shard.contains(room.name)) {
+                metrics->rooms.fetch_sub(1, std::memory_order_relaxed);   // комната так и не появилась
+            }
+            throw;
         }
         return ok("OK");
     });
@@ -136,8 +163,17 @@ Response leave(Context& call, RoomName room) {
 // часть рассылки (prepare_post — может бросить), и, только когда готовы
 // все, каждая фиксируется (commit — не бросает). Отказ на втором шарде
 // откатывает подготовку первого, и сообщение не появится нигде.
+//
+// Этап 12: предел длины — из конфигурации (CONFIG). После фиксации под теми же
+// замками рассылка ставится в очередь исходящих: по строке каждому участнику
+// комнаты, кроме автора. Порядок постановки под замком шарда — порядок
+// сообщений комнаты, и получатель увидит их в том же порядке.
 Response message(Context& call, RoomList rooms, Tail text) {
     const std::shared_ptr<User>& user = call.user();
+    const std::size_t max_message = call.config().max_message;
+    if (max_message != 0 && text.text.size() > max_message) {
+        throw ChatError(std::format("message is {} bytes, max-message is {}", text.text.size(), max_message));
+    }
     return call.on_rooms(rooms.rooms, [&](ShardedChat::Locked& locked) {
         // Все проверки — до рассылки: отказ в третьей комнате не должен
         // оставить сообщение в первых двух.
@@ -162,6 +198,12 @@ Response message(Context& call, RoomList rooms, Tail text) {
         // до исполнения (write-ahead) этого не допускает, но требует отката.
         // Курс вернётся к этому на этапе 17.
         call.journal(record_of(call.session.nick, rooms, text.text));
+        for (const std::string_view room : rooms.rooms) {
+            std::vector<std::shared_ptr<User>> recipients = locked.shard_for(room).members(room).value_or(
+                std::vector<std::shared_ptr<User>>{});
+            std::erase(recipients, user);
+            call.deliver(recipients, std::format("{} {}: {}", room, call.session.nick, text.text));
+        }
         return ok("OK");
     });
 }
@@ -399,6 +441,53 @@ Response archived(Context& call, RoomName room) {
     return ok(call.admin()->archive_status(room.name));
 }
 
+// --- Этап 12 ----------------------------------------------------------------
+
+// /stats: счётчики метрик. Без сервера (execute в тестах) их нет.
+Response stats(Context& call) {
+    if (call.runtime() == nullptr) {
+        throw ChatError("/stats is not available here");
+    }
+    return ok(call.runtime()->metrics.to_string());
+}
+
+// /config — текущая конфигурация; /config set name value — новая версия.
+// Новая строится целиком и публикуется одной записью указателя с release
+// (Published::update): поток, читающий конфигурацию в это время, видит
+// прежнюю или новую, но не смесь полей. Чтение-изменение-публикация — под
+// мьютексом писателей: три связанных поля не заменить атомиками.
+Response configure(Context& call, std::optional<std::string_view> action, std::optional<std::string_view> name,
+                   std::optional<std::string_view> value) {
+    if (call.runtime() == nullptr) {
+        throw ChatError("/config is not available here");
+    }
+    if (!action) {
+        return ok(call.runtime()->config.get().to_string());
+    }
+    if (*action == "set" && name && value) {
+        std::optional<std::string> problem;
+        call.runtime()->config.update([&](RuntimeConfig& next) {
+            problem = set_field(next, *name, *value);
+            return !problem;
+        });
+        if (problem) {
+            throw ChatError(*problem);
+        }
+        return ok("OK");
+    }
+    throw ChatError("usage: /config | /config set <name> <value>");
+}
+
+// /inbox: что доставили этой сессии с прошлого /inbox. На этапе 15 это
+// сделает сетевая сессия сама, записью в сокет.
+Response inbox(Context& call) {
+    const std::vector<std::string> lines = call.user()->take_inbox();
+    if (lines.empty()) {
+        return ok("(empty)");
+    }
+    return Reply::lines(lines);
+}
+
 }  // namespace
 
 const CommandRegistry<Context>& commands() {
@@ -409,6 +498,9 @@ const CommandRegistry<Context>& commands() {
         table.register_command("/join", join)
             .register_command("/leave", leave)
             .register_command("/msg", message)
+            .register_command("/stats", stats)
+            .register_command("/config", configure)
+            .register_command("/inbox", inbox)
             .register_command("/who", who)
             .register_command("/history", history)
             .register_command("/type", type_of)

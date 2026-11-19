@@ -138,10 +138,10 @@ Service::Service(std::vector<TaskStore> stores, const IClock& clock, std::unique
           return shards;
       }()),
       directory_(stripes),
+      config_(RuntimeConfig{default_lease_timeout, 0, retry}),
       log_(std::move(log)),
       events_(std::move(events)),
-      clock_(&clock),
-      retry_(retry) {}
+      clock_(&clock) {}
 
 Service::~Service() {
     // Сначала остановить потоки, которые ходят в шарды: сборщик и PURGE.
@@ -154,17 +154,90 @@ Service::~Service() {
         purgers.swap(purgers_);
     }
     purgers.clear();
+    // Этап 12: последним — поток издателя. Событий больше не ставит никто;
+    // он отдаёт издателю всё, что осталось в очереди, и выходит.
+    if (notifier_.joinable()) {
+        notifier_.request_stop();
+        ready_.release();
+        notifier_.join();
+    }
+}
+
+void Service::start_notifier() {
+    if (!events_ || notifying_) {
+        return;
+    }
+    notifying_ = true;
+    notifier_ = std::jthread([this](std::stop_token stop) {
+        while (true) {
+            // Разрешение семафора — одно на поставленное событие и одно на
+            // выход (деструктор). Событие кладут в очередь до release, так
+            // что за разрешением события оно в очереди уже есть.
+            ready_.acquire();
+            if (std::optional<DomainEvent> event = notices_.pop()) {
+                try {
+                    events_->publish(*event);
+                } catch (...) {
+                    ++lost_events_;
+                }
+                // release: wait_published, увидевший новое значение, видит и
+                // всё, что издатель сделал при публикации (запись в фальшивого
+                // издателя в тестах).
+                delivered_.fetch_add(1, std::memory_order_release);
+                continue;
+            }
+            if (stop.stop_requested()) {
+                return;   // разрешение на выход, и очередь пуста
+            }
+        }
+    });
+}
+
+void Service::wait_published() const noexcept {
+    // relaxed для pushed_: нам нужно только число, поставленное к этому
+    // моменту; acquire для delivered_ — пара release выше.
+    const std::uint64_t target = pushed_.load(std::memory_order_relaxed);
+    while (delivered_.load(std::memory_order_acquire) < target) {
+        std::this_thread::yield();
+    }
 }
 
 std::string_view Service::engine_name() const {
     return shards_.with_shard_shared(0, [](const Shard& shard) { return shard.store.engine_name(); });
 }
 
-TaskId Service::reserve_ids(std::size_t count) {
-    const std::lock_guard lock(ids_mutex_);
-    const TaskId first = next_id_;
-    next_id_ += count;
-    return first;
+// Этап 12: генератор номеров — атомарный счётчик, fetch_add с relaxed.
+//
+// Здесь различаются два требования, и это главное.
+//
+// Уникальность. fetch_add — неделимая операция чтения-изменения-записи: два
+// потока не получат один номер ни при каком порядке памяти, даже relaxed.
+// Все изменения одной атомарной переменной образуют единый порядок
+// модификации, и каждый fetch_add читает значение, записанное предыдущим в
+// этом порядке. Это свойство самой переменной, порядок памяти на него не
+// влияет (тест Ids.UniqueUnderEightThreads).
+//
+// Упорядоченность. Если бы где-то по номеру делался вывод о других данных —
+// «задача 7 получила номер позже задачи 6, значит, данные задачи 6 уже
+// видны», — relaxed был бы неверен: он не даёт отношения «синхронизируется
+// с», и поток, получивший номер 7, вправе не видеть ни одной записи потока,
+// получившего 6. Не помог бы и acq_rel: он синхронизировал бы получателей
+// номеров между собой, но «данные задачи 6» записываются после получения
+// номера, и упорядочить их счётчик не может вовсе.
+//
+// В сервисе такого вывода нет. Задача становится видимой другим потокам
+// только через шард: постановка — под замком шарда, и номер записывается в
+// индекс и в хранилище под ним же; всё упорядочивает мьютекс. Номера могут
+// даже ложиться в очередь не по возрастанию: поток с номером 8 вправе
+// поставить задачу раньше потока с номером 7, — и это ничего не нарушает,
+// потому что порядок выдачи задаёт ключ очереди (приоритет и номер
+// постановки шарда), а не номер задачи. Поэтому relaxed — осознанно.
+//
+// До этапа 12 счётчик был под мьютексом — под замком шарда, вторым замком.
+// Теперь — одна атомарная операция, и постановки разных шардов не ждут друг
+// друга на нём.
+TaskId Service::reserve_ids(std::size_t count) noexcept {
+    return next_id_.fetch_add(count, std::memory_order_relaxed);
 }
 
 template <class F>
@@ -232,6 +305,13 @@ Response Service::submit_all(const std::vector<Batch::Item>& items) {
         std::vector<TaskId> ids;
         std::map<TaskId, State> added;
     };
+    // Этап 12: предел тела — из конфигурации, одна версия на весь пакет.
+    const std::size_t max_body = config_.get().max_body;
+    for (const Batch::Item& item : items) {
+        if (max_body != 0 && item.body.size() > max_body) {
+            throw TaskQError(std::format("task body is {} bytes, max-body is {}", item.body.size(), max_body));
+        }
+    }
     std::vector<PayloadPtr> payloads;
     payloads.reserve(items.size());
     std::map<std::size_t, Group> groups;   // по номеру шарда, по возрастанию
@@ -308,6 +388,7 @@ Response Service::submit_all(const std::vector<Batch::Item>& items) {
         for (std::size_t i = 0; i < items.size(); ++i) {
             raise([&] { return TaskSubmitted{first + i, std::string(items[i].queue), items[i].priority}; });
         }
+        Metrics::add(metrics_.submitted, items.size());
         if (items.size() == 1) {
             return Response{true, "OK id=" + std::to_string(first)};
         }
@@ -358,7 +439,7 @@ Response Service::poll(QueueName queue, std::optional<WorkerName> holder) {
             prepared.holder = std::weak_ptr<Worker>(worker);
             prepared.holder_name = worker->name();
         }
-        prepared.expires = now + lease_timeout_;
+        prepared.expires = now + config_.get().lease_timeout;   // этап 12: из CONFIG
         const auto slot = shard.leases.try_emplace(*id, std::move(prepared)).first;
         try {
             shard.lease_deadlines.emplace(slot->second.expires, *id);
@@ -432,6 +513,7 @@ Service::Reaped Service::reap_shard(Shard& shard, Instant now) {
         // брошенной: держателя нет, и это важнее срока.
         return_lease(shard, id, shard.leases.at(id).abandoned() ? "abandoned" : "expired");
         ++reaped.returned;
+        Metrics::add(metrics_.expired);
     }
     reaped.promoted = shard.store.promote_due(now);
     return reaped;
@@ -523,6 +605,7 @@ Response Service::ack(TaskId id, std::optional<WorkerName> worker) {
         end_lease(shard, id);
         shard.states.commit(id, State::Done);
         shard.failures.erase(id);
+        Metrics::add(metrics_.completed);
         record(id, name(State::Leased), State::Done);
         raise([&] { return TaskCompleted{id}; });
         return Response{true, "OK"};
@@ -536,14 +619,15 @@ Response Service::fail(TaskId id, std::optional<WorkerName> worker) {
     return with_task(id, [&](Shard& shard) {
         shard.states.require(id, State::Failed);   // FAIL — только для выданной задачи
         require_holder(shard, id, worker);
+        const RetryPolicy retry = config_.get().retry;   // этап 12: одна версия на команду
         const auto known = shard.failures.find(id);
         const std::uint32_t failed = (known == shard.failures.end() ? 0 : known->second) + 1;
-        if (const auto pause = retry_.retry_after(failed)) {
+        if (const auto pause = retry.retry_after(failed)) {
             // Место под счётчик — до изменений; если возврат бросит, только
             // что созданный счётчик убирается.
             const auto [counter, created] = shard.failures.try_emplace(id, 0);
             try {
-                return_lease(shard, id, std::format("retry {} of {}", failed + 1, retry_.attempts()));
+                return_lease(shard, id, std::format("retry {} of {}", failed + 1, retry.attempts()));
             } catch (...) {
                 if (created) {
                     shard.failures.erase(counter);
@@ -554,14 +638,15 @@ Response Service::fail(TaskId id, std::optional<WorkerName> worker) {
             // Пауза: задача уже в очереди. Если отложить её не выйдет, она
             // останется готовой без паузы — задача не потеряна.
             shard.store.delay(id, clock_->now() + *pause);
-            return Response{true, std::format("OK, retry {} of {} in {}s", failed + 1, retry_.attempts(),
+            return Response{true, std::format("OK, retry {} of {} in {}s", failed + 1, retry.attempts(),
                                               pause->count())};
         }
         end_lease(shard, id);
         shard.states.commit(id, State::Failed);
         shard.failures.erase(id);
+        Metrics::add(metrics_.failed);
         record(id, name(State::Leased), State::Failed);
-        raise([&] { return TaskFailed{id, std::format("attempt {} of {}", failed, retry_.attempts())}; });
+        raise([&] { return TaskFailed{id, std::format("attempt {} of {}", failed, retry.attempts())}; });
         return Response{true, "OK"};
     });
 }
@@ -639,6 +724,9 @@ Response Service::add_worker(WorkerName worker) {
     }
     const std::string name(worker.name);
     workers_.emplace_hint(place, name, std::make_shared<Worker>(name));
+    // relaxed: изменение — под мьютексом реестра, а читающему STATS нужно
+    // только само число (комментарий к Metrics).
+    metrics_.workers.fetch_add(1, std::memory_order_relaxed);
     return Response{true, "OK"};
 }
 
@@ -665,6 +753,7 @@ Response Service::gone(WorkerName worker) {
         }
         leaving = std::move(it->second);
         workers_.erase(it);
+        metrics_.workers.fetch_sub(1, std::memory_order_relaxed);
     }
     const Instant now = clock_->now();
     shards_.for_each_shard([&](std::size_t, Shard& shard) {
@@ -932,6 +1021,38 @@ Response Service::move(TaskId id, QueueName queue) {
             return std::move(*done);
         }
     }
+}
+
+// --- Этап 12: STATS и CONFIG ---------------------------------------------------
+
+Response Service::stats() const {
+    return Response{true, metrics_.to_string()};
+}
+
+// CONFIG GET — текущая версия; CONFIG SET name value — новая. Новая строится
+// целиком и публикуется одной записью указателя с release
+// (Published::update): поток, читающий конфигурацию в это время, видит
+// прежнюю версию или новую, но не смесь их полей. Связка «прочитать,
+// изменить, опубликовать» — под мьютексом писателей: два CONFIG SET разных
+// полей иначе потеряли бы одно из изменений. Это ровно тот случай, когда
+// несколько полей не заменить одним атомиком.
+Response Service::config(std::string_view action, std::optional<std::string_view> name,
+                         std::optional<std::string_view> value) {
+    if (action == "GET" && !name) {
+        return Response{true, config_.get().to_string()};
+    }
+    if (action == "SET" && name && value) {
+        std::optional<std::string> problem;
+        config_.update([&](RuntimeConfig& next) {
+            problem = set_field(next, *name, *value);
+            return !problem;
+        });
+        if (problem) {
+            throw TaskQError(*problem);
+        }
+        return Response{true, "OK"};
+    }
+    throw TaskQError("usage: CONFIG GET | CONFIG SET <name> <value>");
 }
 
 Response Service::execute(std::string_view line) {

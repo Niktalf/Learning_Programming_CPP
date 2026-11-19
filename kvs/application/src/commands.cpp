@@ -75,13 +75,35 @@ namespace {
 // команду два INCR из двух потоков прочитали бы одно значение и записали
 // одно и то же — потерянное обновление.
 
-Response set_value(Store& store, std::string_view key, std::string_view value) {
-    store.set(std::string(key), Value(value));
-    return ok("OK");
+// Этап 12: предел длины значения — из конфигурации, которую меняет CONFIG
+// SET. Конфигурация читается один раз на команду: в ответе и в проверке —
+// одна и та же версия.
+Response set_value(Call& call, std::string_view key, std::string_view value) {
+    const std::size_t limit = call.config().max_value;
+    if (limit != 0 && value.size() > limit) {
+        throw KvError(std::format("value is {} bytes, max-value is {}", value.size(), limit));
+    }
+    return call.on_key(key, [&](Store& store) {
+        store.set(std::string(key), Value(value));
+        return ok("OK");
+    });
 }
 
-Response get_value(Store& store, std::string_view key) {
-    return ok(require(store, key).to_string());
+// Этап 12: попадание и промах — в метрики STATS.
+Response get_value(Call& call, std::string_view key) {
+    Metrics* const metrics = call.runtime() != nullptr ? &call.runtime()->metrics : nullptr;
+    try {
+        Response response = call.on_key(key, [&](Store& store) { return ok(require(store, key).to_string()); });
+        if (metrics != nullptr) {
+            metrics->on_hit();
+        }
+        return response;
+    } catch (const KeyNotFoundError&) {
+        if (metrics != nullptr) {
+            metrics->on_miss();
+        }
+        throw;
+    }
 }
 
 Response delete_key(Store& store, std::string_view key) {
@@ -271,7 +293,7 @@ Response list_range(Store& store, std::string_view key, std::int64_t start, std:
 // (for_each_shard): ответ собирается из шардов, каждый из которых был
 // захвачен ненадолго. Снимком всего хранилища он не является.
 Response list_keys(Call& call, std::optional<std::string_view> pattern, std::optional<std::size_t> limit) {
-    const std::size_t wanted = limit.value_or(default_keys_limit);
+    const std::size_t wanted = limit.value_or(call.config().keys_limit);   // этап 12: из CONFIG
     std::vector<std::string> found;
     call.store().for_each_shard([&](std::size_t, const Store& shard) {
         if (found.size() < wanted) {
@@ -427,6 +449,42 @@ Response compaction(Call& call) {
     return ok(call.admin()->compaction_status());
 }
 
+// --- Этап 12 ----------------------------------------------------------------
+
+// STATS: счётчики метрик. Без сервера (восстановление, execute) их нет.
+Response stats(Call& call) {
+    if (call.runtime() == nullptr) {
+        throw KvError("STATS is not available here");
+    }
+    return ok(call.runtime()->metrics.to_string());
+}
+
+// CONFIG GET — текущая конфигурация; CONFIG SET name value — новая версия.
+// Новая версия строится целиком и публикуется одной записью указателя
+// (Published::update): поток, читающий конфигурацию в это же время, видит
+// либо прежнюю, либо новую, но не смесь.
+Response config(Call& call, std::string_view action, std::optional<std::string_view> name,
+                std::optional<std::string_view> value) {
+    if (call.runtime() == nullptr) {
+        throw KvError("CONFIG is not available here");
+    }
+    if (action == "GET" && !name) {
+        return ok(call.runtime()->config.get().to_string());
+    }
+    if (action == "SET" && name && value) {
+        std::optional<std::string> problem;
+        call.runtime()->config.update([&](RuntimeConfig& next) {
+            problem = set_field(next, *name, *value);
+            return !problem;
+        });
+        if (problem) {
+            throw KvError(*problem);
+        }
+        return ok("OK");
+    }
+    throw KvError("usage: CONFIG GET | CONFIG SET <name> <value>");
+}
+
 // Обработчик команды с одним ключом — под замком шарда этого ключа.
 // Ключ — первый аргумент команды; остальные передаются как есть. Сигнатура
 // обёртки выводится из сигнатуры обработчика, и реестр по ней по-прежнему
@@ -445,8 +503,8 @@ const CommandRegistry<Call>& commands() {
     // локальной статической переменной потокобезопасна по стандарту.
     static const CommandRegistry<Call> registry = [] {
         CommandRegistry<Call> table;
-        table.add("SET", Effect::Writes, keyed(set_value))
-            .add("GET", Effect::Reads, keyed(get_value))
+        table.add("SET", Effect::Writes, set_value)
+            .add("GET", Effect::Reads, get_value)
             .add("DEL", Effect::Writes, keyed(delete_key))
             .add("EXISTS", Effect::Reads, exists)
             .add("TYPE", Effect::Reads, keyed(type_of))
@@ -472,7 +530,10 @@ const CommandRegistry<Call>& commands() {
             // COMPACT в журнал не пишется: удалённые сборкой ключи сборка
             // пишет сама, как DEL, — по одному под замком своего шарда.
             .add("COMPACT", Effect::Reads, compact)
-            .add("COMPACTION", Effect::Reads, compaction);
+            .add("COMPACTION", Effect::Reads, compaction)
+            // Этап 12.
+            .add("STATS", Effect::Reads, stats)
+            .add("CONFIG", Effect::Reads, config);
         return table;
     }();
     return registry;

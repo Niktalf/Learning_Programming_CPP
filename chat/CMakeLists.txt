@@ -66,6 +66,7 @@ add_library(chat_application
     application/src/lexer.cpp
     application/src/convert.cpp
     application/src/commands.cpp
+    application/src/runtime.cpp
     application/src/server.cpp
     application/src/reply.cpp)
 target_include_directories(chat_application PUBLIC application/include)
@@ -188,6 +189,11 @@ endforeach()
 # Замер движков идёт через хранилище целиком, а ему нужны исключения из ядра.
 target_link_libraries(chat_bench_engines PRIVATE chat_core)
 
+# Этап 12: очередь без блокировок против мьютекса, спин против мьютекса
+# (docs/benchmarks.md).
+add_executable(chat_bench_lockfree bench/bench_lockfree.cpp)
+target_link_libraries(chat_bench_lockfree PRIVATE chat_core chat_warnings)
+
 # Этап 11: масштабирование по потокам — один мьютекс, шарды, shared_mutex и
 # узкое место реестра ников (docs/benchmarks.md). Нужен сервер целиком.
 add_executable(chat_bench_shards bench/bench_shards.cpp)
@@ -223,7 +229,9 @@ add_executable(chat_concurrency_tests
     tests/concurrency/test_load.cpp
     tests/concurrency/test_pool.cpp
     tests/concurrency/test_sweeper.cpp
-    tests/concurrency/test_async_log.cpp)
+    tests/concurrency/test_async_log.cpp
+    tests/concurrency/test_lockfree.cpp
+    tests/concurrency/test_runtime.cpp)
 target_include_directories(chat_concurrency_tests PRIVATE tests tests/concurrency)
 target_link_libraries(chat_concurrency_tests PRIVATE chat_core chat_warnings GTest::gtest_main)
 
@@ -267,10 +275,10 @@ include(GoogleTest)
 gtest_discover_tests(chat_tests)
 gtest_discover_tests(chat_alloc_tests)
 gtest_discover_tests(chat_integration_tests PROPERTIES LABELS integration)
-gtest_discover_tests(chat_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
+gtest_discover_tests(chat_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300 RUN_SERIAL TRUE)
 if(TARGET chat_kafka_tests)
     gtest_discover_tests(chat_kafka_tests PROPERTIES LABELS "integration\\;kafka" TIMEOUT 120
-                         DISCOVERY_TIMEOUT 30)
+                         RUN_SERIAL TRUE DISCOVERY_TIMEOUT 30)
 endif()
 
 # Этап 8: тот же набор тестов на каждом движке хранилища, без единой правки

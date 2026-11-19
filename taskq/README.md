@@ -632,3 +632,31 @@ ctest --test-dir build-tsan -L concurrency     # 100000 задач из 8 пот
 
 Многопоточные тесты — отдельной программой `taskq_concurrency_tests`
 (метка `concurrency`).
+
+## Этап 12: атомики и модель памяти
+
+- **STATS** — `submitted`, `completed`, `failed`, `expired`, `workers` на
+  `std::atomic` с relaxed: почему этого достаточно и что теряется — в
+  `application/include/taskq/runtime.hpp`.
+- **Генератор номеров задач** — `fetch_add` с relaxed. Разбор, почему
+  уникальность и упорядоченность — разные требования и почему второе здесь
+  обеспечивает замок шарда, а не счётчик, — в `Service::reserve_ids`. Тест:
+  100 000 постановок из 8 потоков, номера уникальны.
+- **CONFIG GET / CONFIG SET name value** — `lease-timeout`, `max-body`,
+  `attempts`. Конфигурация неизменяема и публикуется через атомарный
+  указатель с release/acquire (`published.hpp`). Тест с relaxed — и почему на
+  x86 он показывает ноль.
+- **Очередь уведомлений без блокировок** — очередь Майкла–Скотта с
+  взаимопомощью (`ms_queue.hpp`, она же звёздочка). Потоки команд ставят
+  события, один поток издателя отдаёт их в IEventPublisher; издатель больше
+  не вызывается под замком шарда. Порядок событий одной задачи сохраняется.
+- **ABA** — тест `Aba.*` на стеке свободных ячеек очереди (`lockfree.hpp`).
+- **Замеры** (`taskq_bench_lockfree`, docs/benchmarks.md): очередь без
+  блокировок против мьютекса, спин против мьютекса.
+- **SpinLock** на `std::atomic_flag`.
+- **Домашнее задание** — `docs/memory-model.md`.
+
+```bash
+ctest --test-dir build-tsan -L concurrency
+./build-release/taskq_bench_lockfree
+```

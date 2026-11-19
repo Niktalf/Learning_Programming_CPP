@@ -70,6 +70,7 @@ void Server::replay(const ILogSource* history) {
 }
 
 Response Server::handle(std::string line) {
+    runtime_.metrics.on_command();   // этап 12: и неудачные команды — тоже операции
     try {
         // Владелец запроса — эта функция, пока команда исполняется. Кэш
         // только наблюдает через weak_ptr.
@@ -77,7 +78,7 @@ Response Server::handle(std::string line) {
         // Этап 11: команда получает шарды и крючок фиксации. Журнал и
         // события теперь не здесь, после команды, а в committed — под замком
         // шарда, пока порядок изменений ещё определён.
-        Call call(store_, request->text(), request->command().writes(), this, this);
+        Call call(store_, request->text(), request->command().writes(), this, this, &runtime_);
         return request->command()(call);
     } catch (...) {
         // catch (...) допустим только здесь, на самой внешней границе, и
@@ -158,6 +159,7 @@ std::optional<std::size_t> Server::sweep() {
     store_.for_each_shard([&](std::size_t, Store& shard) {
         const std::vector<std::string> keys = shard.collect_expired();
         removed += keys.size();
+        runtime_.metrics.on_expired(keys.size());   // этап 12: вытеснения по TTL
         for (const std::string& key : keys) {
             const std::array<Store*, 1> one{&shard};
             committed(del_record(key), one);
@@ -167,8 +169,15 @@ std::optional<std::size_t> Server::sweep() {
 }
 
 void Server::start_sweeper(std::chrono::milliseconds period) {
+    // Этап 12: период — поле конфигурации (CONFIG SET sweep-ms). Сборщик
+    // читает его в начале каждого ожидания, так что новое значение действует
+    // со следующего прохода.
+    runtime_.config.update([period](RuntimeConfig& next) {
+        next.sweep_period = period;
+        return true;
+    });
     // Присваивание jthread останавливает и дожидается прежнего сборщика.
-    sweeper_ = std::jthread([this, period](std::stop_token stop) {
+    sweeper_ = std::jthread([this](std::stop_token stop) {
         // Сборщик спит на условной переменной до таймаута или до запроса
         // остановки — что раньше. Мьютекс и переменная — свои, локальные:
         // будить сборщика, кроме остановки, некому.
@@ -183,7 +192,8 @@ void Server::start_sweeper(std::chrono::milliseconds period) {
         while (!stop.stop_requested()) {
             // Предикат — только «просили остановиться»: других причин
             // проснуться раньше нет, а ложные пробуждения он отсеивает.
-            if (wake.wait_for(lock, stop, period, [&stop] { return stop.stop_requested(); })) {
+            const std::chrono::milliseconds current = runtime_.config.get().sweep_period;
+            if (wake.wait_for(lock, stop, current, [&stop] { return stop.stop_requested(); })) {
                 break;
             }
             lock.unlock();   // сборка идёт без этого мьютекса

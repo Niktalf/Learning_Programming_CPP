@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kvs/registry.hpp"
+#include "kvs/runtime.hpp"
 #include "kvs/sharded_store.hpp"
 #include "kvs/store.hpp"
 
@@ -57,9 +58,11 @@ protected:
 // шарду только через on_key или on_keys — под его замком.
 class Call {
 public:
+    // Этап 12: runtime — метрики и конфигурация сервера; без сервера
+    // (восстановление из журнала, execute в тестах) — пусто.
     Call(ShardedStore& store, std::string_view text, bool writes, CommitHook* hook = nullptr,
-         AdminPort* admin = nullptr) noexcept
-        : store_(&store), text_(text), writes_(writes), hook_(hook), admin_(admin) {}
+         AdminPort* admin = nullptr, Runtime* runtime = nullptr) noexcept
+        : store_(&store), text_(text), writes_(writes), hook_(hook), admin_(admin), runtime_(runtime) {}
 
     // Команда с одним ключом: захватить его шард, выполнить fn(шард) и, если
     // это удавшееся изменение, зафиксировать его под тем же замком.
@@ -100,6 +103,13 @@ public:
     [[nodiscard]] ShardedStore& shards() noexcept { return *store_; }
 
     [[nodiscard]] AdminPort* admin() const noexcept { return admin_; }
+    [[nodiscard]] Runtime* runtime() const noexcept { return runtime_; }
+
+    // Текущая конфигурация: без сервера — значения по умолчанию.
+    [[nodiscard]] const RuntimeConfig& config() const noexcept {
+        static const RuntimeConfig defaults;
+        return runtime_ != nullptr ? runtime_->config.get() : defaults;
+    }
 
 private:
     ShardedStore* store_;
@@ -107,6 +117,7 @@ private:
     bool writes_;
     CommitHook* hook_;
     AdminPort* admin_;
+    Runtime* runtime_;
 };
 
 }  // namespace kvs

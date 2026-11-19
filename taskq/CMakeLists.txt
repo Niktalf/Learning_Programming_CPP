@@ -64,6 +64,7 @@ add_library(taskq_application
     application/src/lexer.cpp
     application/src/convert.cpp
     application/src/commands.cpp
+    application/src/runtime.cpp
     application/src/service.cpp
     application/src/handler.cpp)
 target_include_directories(taskq_application PUBLIC application/include)
@@ -176,6 +177,11 @@ add_executable(taskq_alloc_tests tests/test_allocations.cpp tools/alloc_counter.
 target_include_directories(taskq_alloc_tests PRIVATE tools)
 target_link_libraries(taskq_alloc_tests PRIVATE taskq_core taskq_warnings GTest::gtest_main)
 
+# Этап 12: очередь без блокировок против мьютекса, спин против мьютекса
+# (docs/benchmarks.md).
+add_executable(taskq_bench_lockfree bench/bench_lockfree.cpp)
+target_link_libraries(taskq_bench_lockfree PRIVATE taskq_core taskq_warnings)
+
 # Этап 11: масштабирование по потокам — один мьютекс, шарды и shared_mutex;
 # индекс «номер → шард» из одной полосы и из 64 (docs/benchmarks.md).
 add_executable(taskq_bench_shards bench/bench_shards.cpp)
@@ -261,18 +267,20 @@ add_executable(taskq_concurrency_tests
     tests/concurrency/test_load.cpp
     tests/concurrency/test_reaper.cpp
     tests/concurrency/test_pool.cpp
-    tests/concurrency/test_async_log.cpp)
+    tests/concurrency/test_async_log.cpp
+    tests/concurrency/test_lockfree.cpp
+    tests/concurrency/test_runtime.cpp)
 target_include_directories(taskq_concurrency_tests PRIVATE tests tests/concurrency)
 target_link_libraries(taskq_concurrency_tests PRIVATE taskq_core taskq_warnings GTest::gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(taskq_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
+gtest_discover_tests(taskq_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300 RUN_SERIAL TRUE)
 gtest_discover_tests(taskq_tests)
 gtest_discover_tests(taskq_alloc_tests)
 gtest_discover_tests(taskq_integration_tests PROPERTIES LABELS integration)
 if(TARGET taskq_kafka_tests)
     gtest_discover_tests(taskq_kafka_tests PROPERTIES LABELS "integration\\;kafka" TIMEOUT 120
-                         DISCOVERY_TIMEOUT 30)
+                         RUN_SERIAL TRUE DISCOVERY_TIMEOUT 30)
 endif()
 
 # Этап 8: тот же набор тестов на каждом движке индекса по номеру, без единой

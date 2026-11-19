@@ -609,3 +609,29 @@ ctest --test-dir build-tsan -L concurrency     # 100000 сообщений из 
 
 Многопоточные тесты — отдельной программой `chat_concurrency_tests` (метка
 `concurrency`).
+
+## Этап 12: атомики и модель памяти
+
+- **/stats** — `delivered`, `connections`, `rooms`, `timed-out` на `std::atomic` с
+  relaxed: почему этого достаточно и что теряется — в
+  `application/include/chat/runtime.hpp`.
+- **/config** и **/config set name value** — `max-message`, `idle-timeout`,
+  `max-rooms`. Конфигурация неизменяема и публикуется через атомарный
+  указатель с release/acquire (`published.hpp`). Тест с relaxed — и почему на
+  x86 он показывает ноль. Предел комнат точен под 8 потоками: место под
+  комнату занимает `fetch_add`.
+- **Очередь исходящих без блокировок** — очередь Майкла–Скотта с
+  взаимопомощью (`ms_queue.hpp`, она же звёздочка). `/msg` ставит строку
+  каждому получателю, один поток доставки раскладывает их по входящим;
+  забрать — **/inbox** (на этапе 15 это сделает сетевая сессия). Порядок
+  сообщений комнаты сохраняется.
+- **ABA** — тест `Aba.*` на стеке свободных ячеек очереди (`lockfree.hpp`).
+- **Замеры** (`chat_bench_lockfree`, docs/benchmarks.md): очередь без
+  блокировок против мьютекса, спин против мьютекса.
+- **SpinLock** на `std::atomic_flag`.
+- **Домашнее задание** — `docs/memory-model.md`.
+
+```bash
+ctest --test-dir build-tsan -L concurrency
+./build-release/chat_bench_lockfree
+```
