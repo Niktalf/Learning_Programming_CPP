@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <random>
 #include <set>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -79,17 +80,24 @@ const std::vector<std::string>& valid_commands() {
 // Инварианты сервиса. Каждый провал — дефект, а не отказ.
 void check_invariants(taskq::Service& service) {
     std::set<taskq::TaskId> queued;
-    service.store().for_each_queue([&](const std::string& queue, const taskq::Queue& tasks) {
-        EXPECT_FALSE(taskq::queue_name_problem(queue).has_value()) << "bad queue: [" << queue << ']';
-        for (const taskq::Task& task : tasks) {
-            const std::string body = task.to_string();
-            EXPECT_TRUE(taskq::is_valid_utf8(body)) << "invalid UTF-8 in task " << task.id();
-            EXPECT_LE(body.size(), taskq::max_line_length) << "huge task " << task.id();
-            EXPECT_TRUE(queued.insert(task.id()).second) << "task queued twice: " << task.id();
-            EXPECT_EQ(taskq::handle(service, "STATUS " + std::to_string(task.id())).text,
-                      "pending in " + queue);
-        }
+    // Этап 11: обход — под замком шарда, а STATUS захватывает тот же шард.
+    // Поэтому сначала собрать пары «задача, очередь», потом спрашивать.
+    std::vector<std::pair<taskq::TaskId, std::string>> where;
+    service.for_each_store([&](const taskq::TaskStore& store) {
+        store.for_each_queue([&](const std::string& queue, const taskq::Queue& tasks) {
+            EXPECT_FALSE(taskq::queue_name_problem(queue).has_value()) << "bad queue: [" << queue << ']';
+            for (const taskq::Task& task : tasks) {
+                const std::string body = task.to_string();
+                EXPECT_TRUE(taskq::is_valid_utf8(body)) << "invalid UTF-8 in task " << task.id();
+                EXPECT_LE(body.size(), taskq::max_line_length) << "huge task " << task.id();
+                EXPECT_TRUE(queued.insert(task.id()).second) << "task queued twice: " << task.id();
+                where.emplace_back(task.id(), queue);
+            }
+        });
     });
+    for (const auto& [id, queue] : where) {
+        EXPECT_EQ(taskq::handle(service, "STATUS " + std::to_string(id)).text, "pending in " + queue);
+    }
     // И обратно: каждая задача в состоянии pending лежит в очереди. Номера
     // выдаются подряд, поэтому перебор до первого неизвестного номера
     // проходит по всем задачам.

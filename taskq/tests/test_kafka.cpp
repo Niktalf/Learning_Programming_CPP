@@ -92,7 +92,8 @@ TEST(Kafka, LifecycleOfOneTaskKeepsItsOrder) {
     MockCluster cluster;
     cluster.topic("taskq.order");
     {
-        taskq::Service service = taskq::make_service(config_for(cluster, "taskq.order"));
+        const auto owned = taskq::make_service(config_for(cluster, "taskq.order"));
+        taskq::Service& service = *owned;
         for (const char* line : {"CREATE build", "WORKER w1", "SUBMIT build a", "SUBMIT build b", "SUBMIT build c",
                                  "POLL build w1", "POLL build w1", "RELEASE 1", "ACK 2", "POLL build w1",
                                  "FAIL 3", "POLL build", "ACK 1", "PURGE build"}) {
@@ -131,7 +132,8 @@ TEST(Kafka, CommandsWorkWhileBrokerIsDown) {
     MockCluster cluster;
     cluster.topic("taskq.down");
     cluster.down();
-    taskq::Service service = taskq::make_service(config_for(cluster, "taskq.down"));
+    const auto owned = taskq::make_service(config_for(cluster, "taskq.down"));
+    taskq::Service& service = *owned;
     ASSERT_TRUE(run(service, "CREATE build"));
     const auto started = std::chrono::steady_clock::now();
     for (int i = 0; i < 100; ++i) {
@@ -148,7 +150,8 @@ TEST(Kafka, FullQueueLosesEventsButKeepsTasks) {
     cluster.down();
     taskq::Config config = config_for(cluster, "taskq.full");
     config.events->max_queued = 3;
-    taskq::Service service = taskq::make_service(config);
+    const auto owned = taskq::make_service(config);
+    taskq::Service& service = *owned;
     ASSERT_TRUE(run(service, "CREATE build"));
     for (int i = 0; i < 10; ++i) {
         ASSERT_TRUE(run(service, "SUBMIT build make"));   // клиенту не отказывают

@@ -60,6 +60,8 @@ public:
     // Сильная гарантия: при броске реестр прежний.
     virtual void move_user(std::string_view from, std::string to) = 0;
     [[nodiscard]] virtual std::size_t user_count() const noexcept = 0;
+    // Этап 11: обход реестра — сборщику неактивных сессий. Порядок любой.
+    virtual void for_each_user(const std::function<void(const std::string&, const UserPtr&)>& fn) = 0;
 
 protected:
     IChatStore() = default;

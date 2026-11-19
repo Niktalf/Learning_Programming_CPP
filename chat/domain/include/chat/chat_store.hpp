@@ -122,6 +122,7 @@ public:
         : BasicChatStore(make_chat_store<Room>(engine), history_capacity) {}
 
     [[nodiscard]] std::size_t history_capacity() const noexcept { return history_capacity_; }
+    [[nodiscard]] const IClock& clock() const noexcept { return *clock_; }
     [[nodiscard]] std::string_view engine_name() const noexcept { return engine_->name(); }
 
     bool create_room(std::string room) {
@@ -149,8 +150,11 @@ public:
     }
 
     // Реестр перестаёт владеть пользователем: на этапе 15 это отключение
-    // клиента. Комнаты об этом не узнают и не должны: их weak_ptr истекают
-    // сами, и is_member, members и рассылка ушедшего больше не видят.
+    // клиента. До этапа 11 комнаты об этом не узнавали и не должны были: их
+    // weak_ptr истекали сами. С этапа 11 сессия держит shared_ptr на
+    // пользователя (горячий путь мимо реестра), и weak_ptr живы, пока жива
+    // сессия. Поэтому уход — три шага (Server::disconnect): пометить
+    // отключённым, убрать из комнат (depart), освободить ник — этот метод.
     //
     // Этап 10: а подписчики узнают — по событию UserLeft на каждую комнату,
     // где пользователь был. Без событий тот, кто смотрит ленту комнаты, не
@@ -210,8 +214,12 @@ public:
     // Вход в комнату. Несуществующая комната создаётся — в чате войти в
     // новую комнату и значит её завести. Возвращает false, если участник уже
     // был в комнате. Незарегистрированный ник — UnknownUserError.
-    bool join(std::string_view room, std::string_view nick) {
-        const std::shared_ptr<User> user = require_user(nick);
+    bool join(std::string_view room, std::string_view nick) { return join(room, require_user(nick)); }
+
+    // Этап 11: то же по объекту пользователя. Шардам комнат реестр ников не
+    // нужен: пользователя им приносит вызывающий, найдя его в реестре
+    // (sharded_chat.hpp) или в сессии.
+    bool join(std::string_view room, const std::shared_ptr<User>& user) {
         // Единственное место, где комната создаётся неявно. Все остальные
         // операции ищут комнату и отсутствующую не создают.
         Room* target = engine_->find_room(room);
@@ -233,9 +241,13 @@ public:
 
     // Выход. false — если комнаты нет или участника в ней не было.
     bool leave(std::string_view room, std::string_view nick) {
-        Room* const target = engine_->find_room(room);
         const std::shared_ptr<User> user = find_user(nick);
-        if (target == nullptr || !user) {
+        return user && leave(room, user);
+    }
+
+    bool leave(std::string_view room, const std::shared_ptr<User>& user) {
+        Room* const target = engine_->find_room(room);
+        if (target == nullptr) {
             return false;
         }
         purge(target->members);
@@ -250,9 +262,44 @@ public:
     }
 
     [[nodiscard]] bool is_member(std::string_view room, std::string_view nick) const {
-        const Room* const target = engine_->find_room(room);
         const std::shared_ptr<User> user = find_user(nick);
-        return target != nullptr && user && target->members.contains(user);
+        return user && is_member(room, user);
+    }
+
+    [[nodiscard]] bool is_member(std::string_view room, const std::shared_ptr<User>& user) const {
+        const Room* const target = engine_->find_room(room);
+        return target != nullptr && target->members.contains(user);
+    }
+
+    // Этап 11: пользователь уходит из всех комнат этого хранилища — при
+    // выходе из чата и когда его отключил сборщик неактивных сессий. По
+    // событию UserLeft на комнату. До этапа 11 выход полагался на то, что
+    // weak_ptr комнат истекут сами; но пока пользователя держит его сессия,
+    // объект жив, и комнаты продолжали бы считать его участником.
+    //
+    // Сильная гарантия: события готовятся до первого удаления; удаление из
+    // std::set по ключу не бросает.
+    void depart(const std::shared_ptr<User>& user) {
+        std::vector<Room*> rooms;
+        std::vector<DomainEvent> events = prepare_events([&](std::vector<DomainEvent>& out) {
+            const std::string nick = user->nick();
+            for (const std::string& room : room_order_) {
+                Room* const target = engine_->find_room(room);
+                if (target != nullptr && target->members.contains(user)) {
+                    out.push_back(UserLeft{room, nick});
+                }
+            }
+        });
+        for (const std::string& room : room_order_) {
+            Room* const target = engine_->find_room(room);
+            if (target != nullptr && target->members.contains(user)) {
+                rooms.push_back(target);   // может бросить — ничего не изменено
+            }
+        }
+        for (Room* const target : rooms) {
+            target->members.erase(user);
+        }
+        emit(events);
     }
 
     // Живые участники, по алфавиту. Каждый удержан shared_ptr: пока вызывающий
@@ -274,9 +321,19 @@ public:
         std::ranges::transform(target->members, std::back_inserter(alive),
                                [](const std::weak_ptr<User>& member) { return member.lock(); });
         std::erase(alive, nullptr);
-        std::ranges::sort(alive, {}, [](const std::shared_ptr<User>& user) -> const std::string& {
-            return user->nick();
-        });
+        // Этап 11: ник — копия (User::nick), и сортировать по проекции,
+        // которая копирует строку на каждое сравнение, расточительно: ники
+        // снимаются один раз, рядом с указателями.
+        std::vector<std::pair<std::string, std::shared_ptr<User>>> named;
+        named.reserve(alive.size());
+        for (std::shared_ptr<User>& user : alive) {
+            named.emplace_back(user->nick(), std::move(user));
+        }
+        std::ranges::sort(named, {}, &std::pair<std::string, std::shared_ptr<User>>::first);
+        alive.clear();
+        for (auto& [nick, user] : named) {
+            alive.push_back(std::move(user));
+        }
         return alive;
     }
 
@@ -337,10 +394,17 @@ public:
     // хранилище станет общим для потоков, одна операция — это и один захват
     // мьютекса: между исключением и уведомлением никто не вклинится.
     void kick(std::string_view room, std::string_view nick, M notice) {
-        Room& target = require_room(room);
         const std::shared_ptr<User> user = find_user(nick);
-        if (!user || !target.members.contains(user)) {
+        if (!user) {
             throw NotMemberError(std::string(room), std::string(nick));
+        }
+        kick(room, user, std::move(notice));
+    }
+
+    void kick(std::string_view room, const std::shared_ptr<User>& user, M notice) {
+        Room& target = require_room(room);
+        if (!target.members.contains(user)) {
+            throw NotMemberError(std::string(room), user->nick());
         }
         // Этап 10: два события одной операции, в порядке фактов: участник
         // вышел, и в комнате появилось уведомление об этом.
@@ -370,17 +434,71 @@ public:
     // Здесь копируется только само сообщение — по разу на комнату.
     // Сравнение подходов — в docs/errors.md.
     void post_many(const std::vector<std::string_view>& rooms, M message) {
+        if (rooms.empty()) {
+            return;
+        }
+        prepare_post(rooms, std::move(message)).commit();
+    }
+
+    // Этап 11: рассылка в две фазы, открыто. Шардированному чату нужна
+    // сильная гарантия поверх нескольких хранилищ: сообщение появляется либо
+    // во всех комнатах всех шардов, либо ни в одной. Для этого он готовит
+    // рассылку в каждом шарде (prepare_post — может бросить) и, только когда
+    // готовы все, фиксирует каждую (commit — не бросает). Подготовка, которую
+    // не зафиксировали, откатывается в деструкторе: узлы индекса удаляются,
+    // запас ёмкости ненаблюдаем.
+    class PreparedPost {
+    public:
+        PreparedPost(PreparedPost&& other) noexcept
+            : store_(std::exchange(other.store_, nullptr)), targets_(std::move(other.targets_)),
+              copies_(std::move(other.copies_)), indexed_(std::move(other.indexed_)),
+              events_(std::move(other.events_)) {}
+        PreparedPost& operator=(PreparedPost&&) = delete;
+        PreparedPost(const PreparedPost&) = delete;
+        PreparedPost& operator=(const PreparedPost&) = delete;
+
+        ~PreparedPost() {
+            if (store_ == nullptr) {
+                return;   // зафиксирована или перемещена
+            }
+            for (std::size_t i = 0; i < indexed_.size(); ++i) {
+                targets_[i]->by_time.erase(indexed_[i]);   // erase по итератору не бросает
+            }
+        }
+
+        // Точка невозврата: только переносы, без выделения памяти.
+        void commit() noexcept {
+            BasicChatStore* const store = std::exchange(store_, nullptr);
+            if (store == nullptr) {
+                return;   // пустая рассылка: фиксировать нечего
+            }
+            store->commit(targets_, copies_);
+            store->emit(events_);
+        }
+
+    private:
+        friend class BasicChatStore;
+        PreparedPost() = default;
+        BasicChatStore* store_ = nullptr;
+        std::vector<Room*> targets_;
+        std::vector<M> copies_;
+        std::vector<typename TimeIndex::iterator> indexed_;
+        std::vector<DomainEvent> events_;
+    };
+
+    [[nodiscard]] PreparedPost prepare_post(const std::vector<std::string_view>& rooms, M message) {
         // Фиксация переносит копии в истории перемещением. Бросающее
         // перемещение сделало бы точку невозврата точкой частичной записи.
         static_assert(std::is_nothrow_move_constructible_v<M>,
                       "post_many needs a message type with a noexcept move constructor");
+        PreparedPost prepared;
         if (rooms.empty()) {
-            return;
+            return prepared;
         }
+        std::vector<Room*>& targets = prepared.targets_;
 
         // Подготовка, шаг 1: все комнаты существуют, и ни одна не названа
         // дважды. Этап 8: поиск повтора — ranges::contains из C++23.
-        std::vector<Room*> targets;
         targets.reserve(rooms.size());
         for (const std::string_view room : rooms) {
             Room* const target = &require_room(room);
@@ -395,7 +513,7 @@ public:
         // Шаг 2: копии сообщения — по одной на каждую комнату, кроме
         // последней: ей достаётся оригинал. Здесь бросают копирования.
         // Этап 8: generate_n вместо цикла со счётчиком.
-        std::vector<M> copies;
+        std::vector<M>& copies = prepared.copies_;
         copies.reserve(targets.size());
         std::ranges::generate_n(std::back_inserter(copies), static_cast<std::ptrdiff_t>(targets.size() - 1),
                                 [&message] { return duplicate(message); });
@@ -404,7 +522,7 @@ public:
         // Этап 10: события — по одному на комнату, с одним и тем же номером
         // сообщения: это одно сообщение в нескольких комнатах. Готовятся
         // здесь, пока бросок ещё ничего не изменил.
-        std::vector<DomainEvent> events = prepare_events([&](std::vector<DomainEvent>& out) {
+        prepared.events_ = prepare_events([&](std::vector<DomainEvent>& out) {
             for (std::size_t i = 0; i < rooms.size(); ++i) {
                 out.push_back(posted(rooms[i], copies[i]));
             }
@@ -415,22 +533,14 @@ public:
         std::ranges::for_each(targets, [](Room* target) { target->history.reserve_one_more(); });
 
         // Шаг 4: узлы индекса по времени. Каждая вставка может бросить; тогда
-        // уже вставленные удаляются, и индекс прежний.
-        std::vector<typename TimeIndex::iterator> indexed;
-        indexed.reserve(targets.size());
-        try {
-            for (std::size_t i = 0; i < targets.size(); ++i) {
-                indexed.push_back(index_entry(*targets[i], copies[i]));
-            }
-        } catch (...) {
-            for (std::size_t i = 0; i < indexed.size(); ++i) {
-                targets[i]->by_time.erase(indexed[i]);
-            }
-            throw;
+        // уже вставленные удалит деструктор PreparedPost, и индекс прежний.
+        // store_ ставится до вставок: с ним деструктор знает, что откатывать.
+        prepared.store_ = this;
+        prepared.indexed_.reserve(targets.size());
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            prepared.indexed_.push_back(index_entry(*targets[i], copies[i]));
         }
-
-        commit(targets, copies);
-        emit(events);
+        return prepared;
     }
 
     // Этап 2: вместо сырого указателя — std::optional. Внутри — ссылка через
@@ -611,6 +721,11 @@ public:
     // MessageIdSource (message_ids.hpp); хранилище только передаёт запрос.
     [[nodiscard]] MessageId next_message_id(std::string author) { return ids_.next(std::move(author)); }
 
+    // Этап 11: источник номеров целиком — шардированному чату, который
+    // одалживает это хранилище единственным шардом и должен продолжить его
+    // нумерацию, а потом вернуть её (sharded_chat.hpp).
+    [[nodiscard]] MessageIdSource& message_ids() noexcept { return ids_; }
+
     // --- Этап 9: активность пользователя ------------------------------------
     //
     // Отметить, что пользователь только что что-то сделал. Время — монотонное
@@ -621,6 +736,20 @@ public:
         if (const std::shared_ptr<User>* const user = engine_->find_user(nick)) {
             (*user)->touch(clock_->now());
         }
+    }
+
+    // Этап 11: пользователи, бездействующие дольше timeout, — сборщику
+    // неактивных сессий. Время — от часов хранилища (IClock): тест сдвигает
+    // подставные часы и получает ответ мгновенно.
+    [[nodiscard]] std::vector<std::shared_ptr<User>> idle_longer_than(std::chrono::steady_clock::duration timeout) {
+        const auto now = clock_->now();
+        std::vector<std::shared_ptr<User>> idle;
+        engine_->for_each_user([&](const std::string&, const std::shared_ptr<User>& user) {
+            if (now - user->last_active() > timeout) {
+                idle.push_back(user);
+            }
+        });
+        return idle;
     }
 
     // Сколько пользователь бездействует; неизвестный ник — пусто.
@@ -688,6 +817,10 @@ public:
     // Запись включается явно: хранилищу, которое никто не опрашивает
     // (замеры, тесты), копить события незачем.
     void record_events(bool on) noexcept { recording_ = on; }
+
+    // Этап 11: есть ли что отдавать — чтобы чтение под замком шарда не
+    // брало ещё и мьютекс издателя ради пустого вектора.
+    [[nodiscard]] bool has_events() const noexcept { return !events_.empty(); }
 
     [[nodiscard]] std::vector<DomainEvent> take_events() noexcept {
         std::vector<DomainEvent> taken;

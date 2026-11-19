@@ -55,7 +55,10 @@ add_library(chat_domain
     domain/src/validate.cpp
     domain/src/owning_buffer.cpp)
 target_include_directories(chat_domain PUBLIC domain/include)
-target_link_libraries(chat_domain PRIVATE chat_warnings)
+# Этап 11: шарды с мьютексами — в домене, и потоки нужны с него.
+# Threads::Threads — переносимый способ сказать «-pthread».
+find_package(Threads REQUIRED)
+target_link_libraries(chat_domain PUBLIC Threads::Threads PRIVATE chat_warnings)
 
 # Прикладной слой: команды, их разбор, сервер с границей ошибок, порт
 # журнала. Знает домен, не знает ни файлов, ни брокера.
@@ -79,6 +82,8 @@ add_library(chat_infrastructure
     infrastructure/src/log.cpp
     infrastructure/src/engines.cpp
     infrastructure/src/event_wire.cpp
+    infrastructure/src/async_log.cpp
+    infrastructure/src/file_archive.cpp
     infrastructure/src/compose.cpp)
 target_include_directories(chat_infrastructure PUBLIC infrastructure/include)
 target_link_libraries(chat_infrastructure PUBLIC chat_application PRIVATE chat_warnings)
@@ -183,6 +188,11 @@ endforeach()
 # Замер движков идёт через хранилище целиком, а ему нужны исключения из ядра.
 target_link_libraries(chat_bench_engines PRIVATE chat_core)
 
+# Этап 11: масштабирование по потокам — один мьютекс, шарды, shared_mutex и
+# узкое место реестра ников (docs/benchmarks.md). Нужен сервер целиком.
+add_executable(chat_bench_shards bench/bench_shards.cpp)
+target_link_libraries(chat_bench_shards PRIVATE chat_core chat_infrastructure chat_warnings)
+
 # Домашнее задание этапа 7: обход участников с удалением внутри цикла.
 # Намеренно неопределённое поведение. Санитайзер адресов его не видит — чтение
 # освобождённого узла происходит внутри libstdc++.so, которая не
@@ -205,6 +215,18 @@ add_test(NAME chat_invalidation_detected
                  "-DEXPECT=singular iterator"
                  -P ${CMAKE_SOURCE_DIR}/cmake/expect_runtime_failure.cmake)
 
+# Этап 11: многопоточные тесты — отдельной программой: синхронизация от
+# движка не зависит, и прогонять их на каждом незачем; к тому же тесты на
+# дедлок запускают дочерние процессы (tests/concurrency/child_process.hpp).
+add_executable(chat_concurrency_tests
+    tests/concurrency/test_deadlock.cpp
+    tests/concurrency/test_load.cpp
+    tests/concurrency/test_pool.cpp
+    tests/concurrency/test_sweeper.cpp
+    tests/concurrency/test_async_log.cpp)
+target_include_directories(chat_concurrency_tests PRIVATE tests tests/concurrency)
+target_link_libraries(chat_concurrency_tests PRIVATE chat_core chat_warnings GTest::gtest_main)
+
 # --- Этап 10: проверки слоёв ------------------------------------------------
 #
 # Домен собирается и работает один: программа линкуется только с
@@ -225,7 +247,13 @@ add_test(NAME chat_core_knows_no_broker
 # требуют вовсе и проходят при остановленном стенде.
 if(CHAT_KAFKA)
     find_path(CHAT_RDKAFKA_MOCK_DIR librdkafka/rdkafka_mock.h HINTS ${RDKAFKA_INCLUDE_DIRS})
-    if(CHAT_RDKAFKA_MOCK_DIR)
+    # Этап 11: под санитайзером потоков сквозной тест не собирается.
+    # librdkafka собрана без TSan, её фоновые потоки санитайзер не видит, и
+    # макет кластера падает внутри библиотеки — не в нашем коде. Гонки
+    # нашего кода санитайзер проверяет на остальных тестах.
+    if(CHAT_RDKAFKA_MOCK_DIR AND CMAKE_CXX_FLAGS MATCHES "sanitize=thread")
+        message(STATUS "ThreadSanitizer: chat_kafka_tests is not built (librdkafka is not instrumented)")
+    elseif(CHAT_RDKAFKA_MOCK_DIR)
         add_executable(chat_kafka_tests tests/test_kafka.cpp)
         target_include_directories(chat_kafka_tests PRIVATE tests ${CHAT_RDKAFKA_MOCK_DIR})
         target_link_libraries(chat_kafka_tests PRIVATE chat_core lab::kafka PkgConfig::RDKAFKA chat_warnings
@@ -239,6 +267,7 @@ include(GoogleTest)
 gtest_discover_tests(chat_tests)
 gtest_discover_tests(chat_alloc_tests)
 gtest_discover_tests(chat_integration_tests PROPERTIES LABELS integration)
+gtest_discover_tests(chat_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
 if(TARGET chat_kafka_tests)
     gtest_discover_tests(chat_kafka_tests PROPERTIES LABELS "integration\\;kafka" TIMEOUT 120
                          DISCOVERY_TIMEOUT 30)

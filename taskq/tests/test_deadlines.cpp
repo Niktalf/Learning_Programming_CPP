@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include <chrono>
 #include <string>
 #include <vector>
 
+#include "purge_wait.hpp"
 #include "taskq/handler.hpp"
 #include "taskq/service.hpp"
 #include "taskq/task_store.hpp"
@@ -25,9 +28,10 @@ std::string reply(Service& service, const std::string& line) {
 }
 
 // Этап 9: подставные часы — порт IClock, переданный в конструктор.
-Service build_service(const ManualClock& clock) {
-    Service service(TaskStore(), clock);
-    static_cast<void>(reply(service, "CREATE build"));
+// Этап 11: сервис не перемещается — фабрика отдаёт его по unique_ptr.
+std::unique_ptr<Service> build_service(const ManualClock& clock) {
+    auto service = std::make_unique<Service>(TaskStore(), clock);
+    static_cast<void>(reply(*service, "CREATE build"));
     return service;
 }
 
@@ -101,18 +105,20 @@ TEST(Deadlines, RedelayMovesTheDeadline) {
 
 TEST(Deadlines, PurgeTakesDelayedTasksToo) {
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     reply(service, "SUBMIT build a");
     reply(service, "SUBMIT build b");
     reply(service, "DELAY 1 60");
-    EXPECT_EQ(reply(service, "PURGE build"), std::string("OK purged=2"));
+    EXPECT_EQ(taskq::testing::purge_and_wait(service, "build"), std::string("OK purged=2"));
     EXPECT_EQ(reply(service, "STATUS 1"), std::string("cancelled"));
-    EXPECT_EQ(service.store().delayed_count(), 0u);
+    EXPECT_EQ(service.inspect("build", [](const TaskStore& store) { return store.delayed_count(); }), 0u);
 }
 
 TEST(Deadlines, ListShowsReadyTasksOnly) {
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     reply(service, "SUBMIT build a");
     reply(service, "SUBMIT build b");
     reply(service, "DELAY 1 60");
@@ -122,7 +128,8 @@ TEST(Deadlines, ListShowsReadyTasksOnly) {
 
 TEST(Deadlines, ExpiredLeaseIsReaped) {
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     service.set_lease_timeout(seconds(30));
     reply(service, "SUBMIT build a");
     reply(service, "SUBMIT build b");
@@ -140,7 +147,8 @@ TEST(Deadlines, ExpiredLeaseIsReaped) {
 
 TEST(Deadlines, AckedLeaseLeavesTheDeadlineIndex) {
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     service.set_lease_timeout(seconds(30));
     reply(service, "SUBMIT build a");
     reply(service, "POLL build");
@@ -154,7 +162,8 @@ TEST(Deadlines, AbandonedAndExpiredCountedOnce) {
     // Задача и брошена (воркер исчез), и просрочена — вернуться должна один
     // раз: список очищается от повторов sort + unique + erase.
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     service.set_lease_timeout(seconds(30));
     reply(service, "WORKER w1");
     reply(service, "SUBMIT build a");
@@ -167,12 +176,13 @@ TEST(Deadlines, AbandonedAndExpiredCountedOnce) {
 
 TEST(Deadlines, ReapPromotesDueDelayedTasks) {
     ManualClock clock;
-    Service service = build_service(clock);
+    const std::unique_ptr<Service> owned = build_service(clock);
+    Service& service = *owned;
     reply(service, "SUBMIT build a");
     reply(service, "DELAY 1 10");
     clock.advance(seconds(10));
     EXPECT_EQ(reply(service, "REAP"), std::string("OK returned=0, promoted=1"));
-    EXPECT_EQ(service.store().delayed_count(), 0u);
+    EXPECT_EQ(service.inspect("build", [](const TaskStore& store) { return store.delayed_count(); }), 0u);
     EXPECT_EQ(reply(service, "LIST build"), std::string("id=1 prio=0 a"));
 }
 

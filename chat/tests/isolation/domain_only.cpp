@@ -67,6 +67,11 @@ public:
         users_.insert(std::move(node));
     }
     [[nodiscard]] std::size_t user_count() const noexcept override { return users_.size(); }
+    void for_each_user(const std::function<void(const std::string&, const UserPtr&)>& fn) override {
+        for (const auto& [nick, user] : users_) {
+            fn(nick, user);
+        }
+    }
 
 private:
     std::map<std::string, Room, std::less<>> rooms_;

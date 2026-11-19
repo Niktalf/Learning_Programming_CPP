@@ -87,9 +87,9 @@ TEST(Kafka, EventsOfOneKeyKeepTheirOrder) {
     MockCluster cluster;
     cluster.topic("kvs.order");
     {
-        kvs::Server server = kvs::make_server(config_for(cluster, "kvs.order"));
+        const std::unique_ptr<kvs::Server> server = kvs::make_server(config_for(cluster, "kvs.order"));
         for (const char* command : {"SET a 1", "SET b 1", "SET a 2", "RPUSH c x", "DEL a", "SET a 3", "GET a"}) {
-            ASSERT_TRUE(server.handle(command).ok) << command;
+            ASSERT_TRUE(server->handle(command).ok) << command;
         }
         // Разрушение сервера разрушает издателя, а тот дожидается отправки.
     }
@@ -122,14 +122,14 @@ TEST(Kafka, CommandsWorkWhileBrokerIsDown) {
     MockCluster cluster;
     cluster.topic("kvs.down");
     cluster.down();
-    kvs::Server server = kvs::make_server(config_for(cluster, "kvs.down"));
+    const std::unique_ptr<kvs::Server> server = kvs::make_server(config_for(cluster, "kvs.down"));
     const auto started = std::chrono::steady_clock::now();
     for (int i = 0; i < 100; ++i) {
-        ASSERT_TRUE(server.handle("INCR n").ok);
+        ASSERT_TRUE(server->handle("INCR n").ok);
     }
     // send не ходит в сеть: сто команд при лежащем брокере — мгновенно.
     EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
-    EXPECT_EQ(server.lost_events(), 0u);   // события ждут в очереди клиента
+    EXPECT_EQ(server->lost_events(), 0u);   // события ждут в очереди клиента
 }
 
 TEST(Kafka, FullQueueLosesEventsButKeepsData) {
@@ -138,12 +138,12 @@ TEST(Kafka, FullQueueLosesEventsButKeepsData) {
     cluster.down();
     kvs::Config config = config_for(cluster, "kvs.full");
     config.events->max_queued = 3;
-    kvs::Server server = kvs::make_server(config);
+    const std::unique_ptr<kvs::Server> server = kvs::make_server(config);
     for (int i = 0; i < 10; ++i) {
-        ASSERT_TRUE(server.handle("INCR n").ok);   // клиенту не отказывают
+        ASSERT_TRUE(server->handle("INCR n").ok);   // клиенту не отказывают
     }
-    EXPECT_EQ(server.lost_events(), 7u);
-    EXPECT_EQ(server.handle("GET n").text, "10");
+    EXPECT_EQ(server->lost_events(), 7u);
+    EXPECT_EQ(server->handle("GET n").text, "10");
 }
 
 TEST(Kafka, EmptyTopicIsRejectedAtStart) {

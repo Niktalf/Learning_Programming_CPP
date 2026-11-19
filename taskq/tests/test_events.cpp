@@ -8,6 +8,7 @@
 #include <variant>
 #include <vector>
 
+#include "purge_wait.hpp"
 #include "fake_publisher.hpp"
 #include "manual_clock.hpp"
 #include "taskq/events.hpp"
@@ -133,7 +134,7 @@ TEST(Events, PurgeCancelsPendingOnly) {
     ASSERT_TRUE(f.run("SUBMIT build b"));
     ASSERT_TRUE(f.run("POLL build"));
     f.publisher.clear();
-    ASSERT_TRUE(f.run("PURGE build"));
+    ASSERT_EQ(taskq::testing::purge_and_wait(f.service, "build"), "OK purged=1");
     ASSERT_EQ(f.events().size(), 1u);
     EXPECT_TRUE(std::holds_alternative<taskq::TaskCancelled>(f.events()[0]));
 }

@@ -1,8 +1,10 @@
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <print>
 #include <string>
@@ -10,6 +12,7 @@
 #include <utility>
 
 #include "kvs/compose.hpp"
+#include "kvs/thread_pool.hpp"
 
 namespace {
 
@@ -39,6 +42,10 @@ void print_help() {
   GETSET <key> <value>       store a value, return the previous one
   IDLETIME <key>             seconds since the key was last written
   MEMORY                     used bytes and the limit
+  EXPIRE <key> <seconds>     remove the key when the time runs out
+  TTL <key>                  seconds left; -1 no expiry, -2 no key
+  COMPACT                    remove expired keys now, in the background
+  COMPACTION                 state of the last COMPACT
   DEMO                       capture by reference vs by value
   HELP / QUIT
 )");
@@ -46,18 +53,21 @@ void print_help() {
 
 void print_usage() {
     std::println(stderr, "usage: kvs_cli [--maxmemory=BYTES] [--log=PATH] [--engine=std|hash|bad-hash|open]\n"
-                         "               [--events] [--brokers=HOST:PORT] [--topic=NAME]");
+                         "               [--events] [--brokers=HOST:PORT] [--topic=NAME]\n"
+                         "               [--shards=N] [--threads=N] [--sweep-ms=MS|--no-sweep]");
 }
 
-void run_capture_demo(const kvs::Store& store) {
+// Этап 11: хранилище — шарды, и обход идёт по каждому под его замком.
+void run_capture_demo(const kvs::ShardedStore& shards) {
     int by_reference = 0;
-    store.for_each([&by_reference](const std::string&, const kvs::Value& value) {
-        by_reference += static_cast<int>(value.size());
-    });
-
     int by_value = 0;
-    store.for_each([by_value](const std::string&, const kvs::Value& value) mutable {
-        by_value += static_cast<int>(value.size());
+    shards.for_each_shard([&](std::size_t, const kvs::Store& store) {
+        store.for_each([&by_reference](const std::string&, const kvs::Value& value) {
+            by_reference += static_cast<int>(value.size());
+        });
+        store.for_each([by_value](const std::string&, const kvs::Value& value) mutable {
+            by_value += static_cast<int>(value.size());
+        });
     });
 
     std::println("captured by reference: {}", by_reference);
@@ -82,18 +92,30 @@ kvs::KafkaOptions& events_of(kvs::Config& options) {
     return *options.events;
 }
 
+// Этап 11: параметры запуска — конфигурация сервера и размер пула, который
+// исполняет команды. Пул — дело консольного клиента, а не сервера: на этапе
+// 15 команды будут исполнять сетевые сессии.
+struct Arguments {
+    kvs::Config config;
+    std::size_t threads = kvs::ThreadPool::default_size();
+};
+
 // Разбор аргументов. Неизвестный аргумент — отказ запуска, а не молчаливое
 // игнорирование: опечатка в «--maxmemroy» иначе дала бы хранилище без
 // предела, и заметил бы это только тот, у кого кончилась память.
 // Этап 9: движок по умолчанию — из KVS_ENGINE, как и у тестов; окружение
 // читает консольный клиент, а не ядро.
-[[nodiscard]] std::optional<kvs::Config> parse_arguments(int argc, char* argv[]) {
+[[nodiscard]] std::optional<Arguments> parse_arguments(int argc, char* argv[]) {
     constexpr std::string_view memory_prefix = "--maxmemory=";
     constexpr std::string_view log_prefix = "--log=";
     constexpr std::string_view engine_prefix = "--engine=";
     constexpr std::string_view brokers_prefix = "--brokers=";
     constexpr std::string_view topic_prefix = "--topic=";
-    kvs::Config options;
+    constexpr std::string_view shards_prefix = "--shards=";
+    constexpr std::string_view threads_prefix = "--threads=";
+    constexpr std::string_view sweep_prefix = "--sweep-ms=";
+    Arguments arguments;
+    kvs::Config& options = arguments.config;
     options.engine = kvs::default_engine_kind();
     for (int i = 1; i < argc; ++i) {
         const std::string_view argument = argv[i];
@@ -120,39 +142,65 @@ kvs::KafkaOptions& events_of(kvs::Config& options) {
             events_of(options).brokers = std::string(argument.substr(brokers_prefix.size()));
         } else if (argument.starts_with(topic_prefix) && argument.size() > topic_prefix.size()) {
             events_of(options).topic = std::string(argument.substr(topic_prefix.size()));
+        } else if (argument.starts_with(shards_prefix)) {
+            const auto count = to_size(argument.substr(shards_prefix.size()));
+            if (!count || *count == 0) {
+                return std::nullopt;
+            }
+            options.shards = *count;
+        } else if (argument.starts_with(threads_prefix)) {
+            const auto count = to_size(argument.substr(threads_prefix.size()));
+            if (!count || *count == 0) {
+                return std::nullopt;
+            }
+            arguments.threads = *count;
+        } else if (argument.starts_with(sweep_prefix)) {
+            const auto ms = to_size(argument.substr(sweep_prefix.size()));
+            if (!ms || *ms == 0) {
+                return std::nullopt;
+            }
+            options.sweep = std::chrono::milliseconds(*ms);
+        } else if (argument == "--no-sweep") {
+            options.sweep.reset();
         } else {
             return std::nullopt;
         }
     }
-    return options;
+    return arguments;
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    const auto options = parse_arguments(argc, argv);
-    if (!options) {
+    const auto arguments = parse_arguments(argc, argv);
+    if (!arguments) {
         print_usage();
         return 2;
     }
 
+    const kvs::Config* const options = &arguments->config;
+
     // Запуск — отдельная граница, не командная: журнал не открылся или не
-    // воспроизвёлся, и работать дальше нельзя. Сервер строится в optional
-    // через emplace, без кучи, — только затем, чтобы конструктор оказался
-    // внутри try, а цикл команд снаружи.
-    std::optional<kvs::Server> server;
+    // воспроизвёлся, и работать дальше нельзя. Этап 11: сервер не
+    // перемещается и приходит по unique_ptr.
+    std::unique_ptr<kvs::Server> server;
     try {
-        server.emplace(kvs::make_server(*options));
+        server = kvs::make_server(*options);
     } catch (const std::exception& e) {
         std::println(stderr, "cannot start: {}", e.what());
         return 1;
     }
 
-    std::println("KVS, stage 10, engine {}", server->store().engine_name());
+    std::println("KVS, stage 11, engine {}, {} shards, {} threads", server->store().engine_name(),
+                 server->store().shard_count(), arguments->threads);
     if (options->events) {
         std::println("events: {} on {}", options->events->topic, options->events->brokers);
     }
     print_help();
+
+    // Пул — после сервера: разрушается первым и дорабатывает принятые
+    // команды, пока сервер ещё жив.
+    kvs::ThreadPool pool(arguments->threads);
 
     std::string raw;   // объявлена до цикла: в неё читает std::getline
     while (std::getline(std::cin, raw)) {
@@ -173,7 +221,14 @@ int main(int argc, char* argv[]) {
         }
         // Вся обработка ошибок команд — внутри handle. Здесь нет ни одного
         // try: консольный клиент просто печатает ответ, каким бы он ни был.
-        std::println("{}", server->handle(std::move(raw)).text);
+        //
+        // Этап 11: команду исполняет поток пула. Консоль одна, и ответ
+        // нужен до следующей строки, поэтому клиент сразу ждёт future; на
+        // этапе 15 так же будут ждать сетевые сессии, каждая своего ответа,
+        // и пул будет работать на всех разом.
+        std::println("{}", pool.submit([&server, line = std::move(raw)]() mutable {
+                               return server->handle(std::move(line));
+                           }).get().text);
     }
     if (server->lost_events() > 0) {
         std::println(stderr, "events lost: {}", server->lost_events());

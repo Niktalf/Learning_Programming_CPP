@@ -24,6 +24,10 @@ UnknownTaskError::UnknownTaskError(TaskId id)
 UnknownWorkerError::UnknownWorkerError(std::string worker)
     : TaskQError("no such worker: " + worker), worker_(std::move(worker)) {}
 
+LeaseLostError::LeaseLostError(TaskId id, std::string worker, std::string holder)
+    : TaskQError("task " + std::to_string(id) + " is not leased by " + worker), id_(id),
+      worker_(std::move(worker)), holder_(std::move(holder)) {}
+
 InvalidTransitionError::InvalidTransitionError(TaskId id, State from, State to)
     : TaskQError("task " + std::to_string(id) + ": " + std::string(name(from)) + " -> " +
                  std::string(name(to)) + " not allowed"),

@@ -104,6 +104,24 @@ private:
     std::string operation_;
 };
 
+// Этап 11: воркер подтверждает задачу, которую уже не держит: его аренда
+// истекла, сборщик вернул задачу в очередь, и её выдали другому. Задача
+// существует и выдана — но не ему. 409, как и запрещённый переход.
+class LeaseLostError : public TaskQError {
+public:
+    LeaseLostError(TaskId id, std::string worker, std::string holder);
+
+    [[nodiscard]] TaskId id() const noexcept { return id_; }
+    [[nodiscard]] const std::string& worker() const noexcept { return worker_; }
+    // Кто держит задачу сейчас; пусто — анонимная аренда.
+    [[nodiscard]] const std::string& holder() const noexcept { return holder_; }
+
+private:
+    TaskId id_;
+    std::string worker_;
+    std::string holder_;
+};
+
 // Операция неприменима к виду тела: BUMP текстовой задачи. На этапе 16 — 409.
 class TypeMismatchError : public TaskQError {
 public:

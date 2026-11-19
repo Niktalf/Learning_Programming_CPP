@@ -140,14 +140,14 @@ TEST(Events, PublisherFailureLosesEventButNotMessage) {
     f.publisher.fail(true);
     EXPECT_TRUE(f.run(f.alice, "/msg #general still here"));
     EXPECT_EQ(f.server.lost_events(), 1u);
-    EXPECT_EQ(f.server.store().history("#general")->get().size(), 2u);   // уведомление и сообщение
+    EXPECT_EQ(f.server.chat().history_size("#general"), 2u);   // уведомление и сообщение
 }
 
 TEST(Events, ServerWithoutPublisherRecordsNothing) {
     Server server;
     Session alice = server.login("alice");
     ASSERT_TRUE(server.handle(alice, "/join #general").ok);
-    EXPECT_TRUE(server.store().take_events().empty());
+    EXPECT_FALSE(server.chat().has_events());
 }
 
 TEST(Events, RoomOfEveryEvent) {

@@ -1,8 +1,12 @@
 #include "chat/compose.hpp"
 
 #include <memory>
+#include <utility>
+#include <vector>
 
+#include "chat/async_log.hpp"
 #include "chat/engines.hpp"
+#include "chat/file_archive.hpp"
 #include "chat/errors.hpp"
 #include "chat/log.hpp"
 
@@ -25,11 +29,39 @@ namespace {
 
 }  // namespace
 
-Server make_server(const Config& config, const IClock& clock) {
-    ChatStore store(make_chat_store<ChatStore::Room>(config.engine), config.history_capacity, clock);
+std::unique_ptr<Server> make_server(const Config& config, const IClock& clock) {
     std::unique_ptr<IEventPublisher> events = make_publisher(config);
-    std::unique_ptr<ILogSink> log = config.log ? std::make_unique<AppendOnlyLog>(*config.log) : nullptr;
-    return Server(std::move(store), std::move(log), std::move(events));
+    // Этап 11: файл журнала пишет поток AsyncLogSink (Active Object), а
+    // Server только ставит записи в его очередь — под замком шарда, где
+    // файлу делать нечего.
+    std::unique_ptr<ILogSink> log;
+    if (config.log) {
+        log = std::make_unique<AsyncLogSink>(std::make_unique<AppendOnlyLog>(*config.log));
+    }
+    std::unique_ptr<IArchiveSink> archive;
+    if (config.archive) {
+        archive = std::make_unique<FileArchive>(*config.archive);
+    }
+    const auto make_store = [&] {
+        return ChatStore(make_chat_store<ChatStore::Room>(config.engine), config.history_capacity, clock);
+    };
+    std::unique_ptr<Server> server;
+    if (config.shards <= 1) {
+        server = std::make_unique<Server>(make_store(), std::move(log), std::move(events), std::move(archive));
+    } else {
+        // Шарды комнат и отдельное хранилище-реестр ников.
+        std::vector<ChatStore> shards;
+        shards.reserve(config.shards);
+        for (std::size_t i = 0; i < config.shards; ++i) {
+            shards.push_back(make_store());
+        }
+        server = std::make_unique<Server>(std::move(shards), make_store(), std::move(log), std::move(events),
+                                          std::move(archive));
+    }
+    if (config.idle_timeout) {
+        server->start_sweeper(config.sweep_period, *config.idle_timeout);
+    }
+    return server;
 }
 
 }  // namespace chat

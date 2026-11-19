@@ -1,8 +1,11 @@
 #include "taskq/compose.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
+#include <vector>
 
+#include "taskq/async_log.hpp"
 #include "taskq/engines.hpp"
 #include "taskq/errors.hpp"
 #include "taskq/log.hpp"
@@ -26,14 +29,25 @@ namespace {
 
 }  // namespace
 
-Service make_service(const Config& config, const IClock& clock) {
-    TaskStore store(make_task_index<TaskStore::IndexEntry>(config.engine), clock);
+std::unique_ptr<Service> make_service(const Config& config, const IClock& clock) {
+    // Этап 11: файл журнала пишет поток AsyncLogSink (Active Object), а
+    // Service только ставит записи в его очередь — под замком шарда, где
+    // файлу делать нечего.
     std::unique_ptr<ILogSink> log;
     if (config.log) {
-        log = std::make_unique<AppendOnlyLog>(*config.log);
+        log = std::make_unique<AsyncLogSink>(std::make_unique<AppendOnlyLog>(*config.log));
     }
-    Service service(std::move(store), clock, std::move(log), config.retry, make_publisher(config));
-    service.set_lease_timeout(config.lease_timeout);
+    std::vector<TaskStore> shards;
+    shards.reserve(std::max<std::size_t>(config.shards, 1));
+    for (std::size_t i = 0; i < std::max<std::size_t>(config.shards, 1); ++i) {
+        shards.emplace_back(make_task_index<TaskStore::IndexEntry>(config.engine), clock);
+    }
+    auto service = std::make_unique<Service>(std::move(shards), clock, std::move(log), config.retry,
+                                             make_publisher(config), config.stripes);
+    service->set_lease_timeout(config.lease_timeout);
+    if (config.reap_period) {
+        service->start_reaper(*config.reap_period);
+    }
     return service;
 }
 

@@ -57,6 +57,23 @@ public:
     // только сравнение ключей — а сравнение целых не бросает.
     void admit(std::map<TaskId, State>& prepared) noexcept { states_.merge(prepared); }
 
+    // --- Этап 11: состояния живут в шарде своей задачи ---------------------
+
+    [[nodiscard]] bool contains(TaskId id) const noexcept { return states_.contains(id); }
+
+    // MOVE в другой шард: запись переезжает узлом — extract здесь, admit
+    // там, — без выделения памяти. Пустой узел — задачи здесь нет.
+    [[nodiscard]] std::map<TaskId, State> release(TaskId id) noexcept {
+        std::map<TaskId, State> moved;
+        if (auto node = states_.extract(id)) {
+            moved.insert(std::move(node));
+        }
+        return moved;
+    }
+
+    // Откат неудачной постановки. Не бросает.
+    void forget(TaskId id) noexcept { states_.erase(id); }
+
 private:
     std::map<TaskId, State> states_;
 };

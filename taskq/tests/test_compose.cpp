@@ -37,7 +37,8 @@ TEST(Compose, JournalFileRecordsTransitions) {
     const taskq::testing::TempDir dir;
     const auto path = dir.file("transitions.log");
     {
-        taskq::Service service = taskq::make_service(with_log(path));
+        const auto owned = taskq::make_service(with_log(path));
+        taskq::Service& service = *owned;
         for (const char* const line : {"CREATE build", "SUBMIT build a", "POLL build", "ACK 1"}) {
             static_cast<void>(taskq::handle(service, line));
         }
@@ -58,8 +59,9 @@ TEST(Compose, ConfigReachesTheService) {
     taskq::Config config;
     config.engine = taskq::EngineKind::Open;
     config.retry = taskq::RetryPolicy(2, std::chrono::seconds(5));
-    taskq::Service service = taskq::make_service(config);
-    EXPECT_EQ(service.store().engine_name(), "open");
+    const auto owned = taskq::make_service(config);
+    taskq::Service& service = *owned;
+    EXPECT_EQ(service.engine_name(), "open");
     for (const char* const line : {"CREATE build", "SUBMIT build a", "POLL build"}) {
         static_cast<void>(taskq::handle(service, line));
     }

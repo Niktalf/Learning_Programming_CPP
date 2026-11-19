@@ -48,12 +48,15 @@ namespace {
 
 // Комната существует, и участник в ней состоит. Одна точка, где отказ
 // превращается в исключение, — чтобы не повторять проверку в каждой команде.
-void require_member(const ChatStore& store, std::string_view room, const std::string& nick) {
+//
+// Этап 11: членство — по объекту пользователя, а не по нику: реестр ников не
+// нужен, и шард проверяет его сам.
+void require_member(const ChatStore& store, std::string_view room, const std::shared_ptr<User>& user) {
     if (!store.contains(room)) {
         throw UnknownRoomError(std::string(room));
     }
-    if (!store.is_member(room, nick)) {
-        throw NotMemberError(std::string(room), nick);
+    if (!store.is_member(room, user)) {
+        throw NotMemberError(std::string(room), user->nick());
     }
 }
 
@@ -77,13 +80,15 @@ void require_room(const ChatStore& store, std::string_view room) {
 
 // Сообщение с идентификатором от хранилища. Все отправки идут через эту
 // функцию: сообщение без идентификатора в истории не появляется.
-[[nodiscard]] MessagePtr stamped(ChatStore& store, MessagePtr message) {
-    message->assign_id(store.next_message_id(message->author()));
+//
+// Этап 11: номер — от шардированного чата, общий на все шарды.
+[[nodiscard]] MessagePtr stamped(ShardedChat& chat, MessagePtr message) {
+    message->assign_id(chat.next_message_id(message->author()));
     return message;
 }
 
-[[nodiscard]] MessagePtr notice(ChatStore& store, const std::string& author, std::string text) {
-    return stamped(store, make_notice(author, std::move(text)));
+[[nodiscard]] MessagePtr notice(ShardedChat& chat, const std::string& author, std::string text) {
+    return stamped(chat, make_notice(author, std::move(text)));
 }
 
 // Запись журнала: комнаты через запятую, автор и текст через табуляцию.
@@ -97,41 +102,72 @@ void require_room(const ChatStore& store, std::string_view room) {
 // --- Обработчики. Первый параметр — контекст, остальные — аргументы
 // команды; реестр разбирает их по типам параметров сам. -------------------
 
+//
+// Этап 11: каждая команда в одной комнате — целиком под замком её шарда
+// (Context::on_room). Вход и уведомление о нём — одна секция: между ними
+// никто не напишет в комнату, и в истории уведомление стоит сразу за входом.
 Response join(Context& call, RoomName room) {
-    const std::string& nick = call.session.nick;
-    if (call.store.join(room.name, nick)) {
-        call.store.post(room.name, notice(call.store, nick, nick + " joined"));
-    }
-    return ok("OK");
+    const std::shared_ptr<User>& user = call.user();
+    const std::string nick = call.session.nick;
+    return call.on_room(room.name, [&](ChatStore& shard) {
+        if (shard.join(room.name, user)) {
+            shard.post(room.name, notice(call.chat, nick, nick + " joined"));
+        }
+        return ok("OK");
+    });
 }
 
 Response leave(Context& call, RoomName room) {
-    const std::string& nick = call.session.nick;
-    require_member(call.store, room.name, nick);
-    call.store.leave(room.name, nick);
-    call.store.post(room.name, notice(call.store, nick, nick + " left"));
-    return ok("OK");
+    const std::shared_ptr<User>& user = call.user();
+    const std::string nick = call.session.nick;
+    return call.on_room(room.name, [&](ChatStore& shard) {
+        require_member(shard, room.name, user);
+        shard.leave(room.name, user);
+        shard.post(room.name, notice(call.chat, nick, nick + " left"));
+        return ok("OK");
+    });
 }
 
 // /msg #a,#b текст: RoomList — один токен со списком, Tail — весь остаток.
+//
+// Этап 11: комнаты рассылки — в разных шардах. Все их шарды захватываются
+// разом, по возрастанию номера (ShardedChat::with_rooms, тесты Deadlock.*).
+// Сильная гарантия поверх шардов — двумя фазами: каждый шард готовит свою
+// часть рассылки (prepare_post — может бросить), и, только когда готовы
+// все, каждая фиксируется (commit — не бросает). Отказ на втором шарде
+// откатывает подготовку первого, и сообщение не появится нигде.
 Response message(Context& call, RoomList rooms, Tail text) {
-    // Все проверки — до рассылки: отказ в третьей комнате не должен оставить
-    // сообщение в первых двух. Сама рассылка атомарна.
-    std::ranges::for_each(rooms.rooms,
-                          [&call](std::string_view room) { require_member(call.store, room, call.session.nick); });
-    call.store.post_many(rooms.rooms, stamped(call.store, make_message(call.session.nick, text.text)));
-    // В журнал — только успешно отправленные сообщения. Если запись не
-    // удалась, сообщение уже в истории, а клиент получит ошибку; журнал до
-    // исполнения (write-ahead) этого не допускает, но требует отката. Курс
-    // вернётся к этому на этапе 17.
-    if (call.journal != nullptr) {
-        call.journal->append(record_of(call.session.nick, rooms, text.text));
-    }
-    return ok("OK");
+    const std::shared_ptr<User>& user = call.user();
+    return call.on_rooms(rooms.rooms, [&](ShardedChat::Locked& locked) {
+        // Все проверки — до рассылки: отказ в третьей комнате не должен
+        // оставить сообщение в первых двух.
+        std::ranges::for_each(rooms.rooms, [&](std::string_view room) {
+            require_member(locked.shard_for(room), room, user);
+        });
+        MessagePtr original = stamped(call.chat, make_message(call.session.nick, text.text));
+        std::vector<ChatStore::PreparedPost> prepared;
+        prepared.reserve(locked.indices().size());
+        for (const std::size_t index : locked.indices()) {
+            std::vector<std::string_view> own;
+            std::ranges::copy_if(rooms.rooms, std::back_inserter(own),
+                                 [&](std::string_view room) { return call.chat.shard_of(room) == index; });
+            prepared.push_back(locked.shard(index).prepare_post(own, duplicate(original)));
+        }
+        for (ChatStore::PreparedPost& part : prepared) {
+            part.commit();
+        }
+        // В журнал — только успешно отправленные сообщения, под теми же
+        // замками: порядок в журнале — порядок в историях. Если запись не
+        // удалась, сообщение уже в истории, а клиент получит ошибку; журнал
+        // до исполнения (write-ahead) этого не допускает, но требует отката.
+        // Курс вернётся к этому на этапе 17.
+        call.journal(record_of(call.session.nick, rooms, text.text));
+        return ok("OK");
+    });
 }
 
 Response who(Context& call, RoomName room) {
-    const auto members = call.store.members(room.name);
+    const auto members = call.on_room(room.name, [&](const ChatStore& shard) { return shard.members(room.name); });
     if (!members) {
         throw UnknownRoomError(std::string(room.name));
     }
@@ -143,14 +179,20 @@ Response who(Context& call, RoomName room) {
 // арность «от 1 до 3» реестр выводит сам.
 Response history(Context& call, RoomName room, std::optional<std::size_t> limit,
                  std::optional<Nick> author) {
-    const auto selected = call.store.history_where(
-        room.name,
-        [&author](const MessagePtr& item) { return !author || item->author() == author->name; },
-        limit.value_or(default_history_limit));
-    if (!selected) {
-        throw UnknownRoomError(std::string(room.name));
-    }
-    return Reply::history(*selected, false);
+    // Этап 11: ответ собирается под замком шарда. Entry — ссылка на слот
+    // кольцевого буфера истории; отпусти замок до форматирования — и /msg из
+    // другого потока вытеснит сообщение и положит в слот новое, пока мы его
+    // печатаем. Это поймал нагрузочный тест: разыменование пустого
+    // unique_ptr при полной истории (tests/concurrency/test_load.cpp).
+    return call.on_room(room.name, [&](const ChatStore& shard) {
+        const auto selected = shard.history_where(
+            room.name, [&author](const MessagePtr& item) { return !author || item->author() == author->name; },
+            limit.value_or(default_history_limit));
+        if (!selected) {
+            throw UnknownRoomError(std::string(room.name));
+        }
+        return Reply::history(*selected, false);
+    });
 }
 
 // Этап 8: история по времени. /since #room <ms> [limit] — первые limit
@@ -159,36 +201,52 @@ Response history(Context& call, RoomName room, std::optional<std::size_t> limit,
 // она печатается в каждой строке ответа: так её можно взять для следующего
 // запроса. Поиск — по индексу по времени, красно-чёрному дереву.
 Response since(Context& call, RoomName room, std::uint64_t moment, std::optional<std::size_t> limit) {
-    const auto selected = call.store.history_between(room.name, moment, std::numeric_limits<std::uint64_t>::max(),
-                                                     limit.value_or(default_history_limit),
-                                                     ChatStore::Window::Earliest);
-    if (!selected) {
-        throw UnknownRoomError(std::string(room.name));
-    }
-    return Reply::history(*selected, true);
+    // Под замком, как /history: Entry ссылается в историю шарда.
+    return call.on_room(room.name, [&](const ChatStore& shard) {
+        const auto selected =
+            shard.history_between(room.name, moment, std::numeric_limits<std::uint64_t>::max(),
+                                  limit.value_or(default_history_limit), ChatStore::Window::Earliest);
+        if (!selected) {
+            throw UnknownRoomError(std::string(room.name));
+        }
+        return Reply::history(*selected, true);
+    });
 }
 
 Response until(Context& call, RoomName room, std::uint64_t moment, std::optional<std::size_t> limit) {
-    const auto selected = call.store.history_between(room.name, 0, moment, limit.value_or(default_history_limit),
-                                                     ChatStore::Window::Latest);
-    if (!selected) {
-        throw UnknownRoomError(std::string(room.name));
-    }
-    return Reply::history(*selected, true);
+    return call.on_room(room.name, [&](const ChatStore& shard) {
+        const auto selected = shard.history_between(room.name, 0, moment, limit.value_or(default_history_limit),
+                                                    ChatStore::Window::Latest);
+        if (!selected) {
+            throw UnknownRoomError(std::string(room.name));
+        }
+        return Reply::history(*selected, true);
+    });
 }
 
 Response type_of(Context& call, RoomName room, std::size_t index) {
-    require_room(call.store, room.name);
-    const auto item = std::as_const(call.store).message_at(room.name, index);
-    if (!item) {
-        throw MessageNotFoundError(std::string(room.name), index);
-    }
-    return ok(std::string(item->get()->type_name()));
+    return call.on_room(room.name, [&](const ChatStore& shard) {
+        require_room(shard, room.name);
+        const auto item = shard.message_at(room.name, index);
+        if (!item) {
+            throw MessageNotFoundError(std::string(room.name), index);
+        }
+        return ok(std::string(item->get()->type_name()));
+    });
 }
 
+//
+// Этап 11: счётчик реакции меняется на месте, внутри истории, — и только под
+// замком шарда: два /react из двух потоков иначе прочли бы одно значение.
+Response react_in(ChatStore& shard, RoomName room, std::size_t index, std::optional<std::int64_t> step);
+
 Response react(Context& call, RoomName room, std::size_t index, std::optional<std::int64_t> step) {
-    require_room(call.store, room.name);
-    const auto item = call.store.message_at(room.name, index);
+    return call.on_room(room.name, [&](ChatStore& shard) { return react_in(shard, room, index, step); });
+}
+
+Response react_in(ChatStore& shard, RoomName room, std::size_t index, std::optional<std::int64_t> step) {
+    require_room(shard, room.name);
+    const auto item = shard.message_at(room.name, index);
     if (!item) {
         throw MessageNotFoundError(std::string(room.name), index);
     }
@@ -210,26 +268,34 @@ Response react(Context& call, RoomName room, std::size_t index, std::optional<st
 // отвергнет строку с подсказкой. Это лучше, чем молча взять первое слово.
 Response topic(Context& call, RoomName room, std::optional<Text> text) {
     if (!text) {
-        const auto current = call.store.topic(room.name);
+        const auto current = call.on_room(room.name, [&](const ChatStore& shard) { return shard.topic(room.name); });
         if (!current) {
             throw UnknownRoomError(std::string(room.name));
         }
         return ok(current->empty() ? "(no topic)" : *current);
     }
-    const std::string& nick = call.session.nick;
-    require_member(call.store, room.name, nick);
-    // Сначала уведомление, потом тема: post может бросить, а присваивание
-    // перемещением — нет. В обратном порядке бросок post оставил бы тему
-    // сменённой без следа в истории.
-    std::string value(text->text);
-    call.store.post(room.name, notice(call.store, nick, nick + " set topic: " + value));
-    call.store.set_topic(room.name, std::move(value));
-    return ok("OK");
+    const std::shared_ptr<User>& user = call.user();
+    const std::string nick = call.session.nick;
+    return call.on_room(room.name, [&](ChatStore& shard) {
+        require_member(shard, room.name, user);
+        // Сначала уведомление, потом тема: post может бросить, а
+        // присваивание перемещением — нет. В обратном порядке бросок post
+        // оставил бы тему сменённой без следа в истории.
+        std::string value(text->text);
+        shard.post(room.name, notice(call.chat, nick, nick + " set topic: " + value));
+        shard.set_topic(room.name, std::move(value));
+        return ok("OK");
+    });
 }
 
+//
+// Этап 11: смена ника — дело реестра, комнат она не касается: они держат
+// объект пользователя, а ник у объекта меняется под его собственным
+// мьютексом (user.hpp).
 Response nick(Context& call, Nick next) {
     std::string name(next.name);
-    call.store.rename(call.session.nick, name);
+    static_cast<void>(call.user());
+    call.chat.with_registry([&](ChatStore& registry) { registry.rename(call.session.nick, name); });
     // Сессия меняется последней: если rename бросил, ник прежний и в реестре,
     // и в сессии.
     call.session.nick = std::move(name);
@@ -242,15 +308,24 @@ Response nick(Context& call, Nick next) {
 // одна операция хранилища kick, а не leave и затем post: если бы post
 // бросил, участник уже был бы исключён, а в истории об этом ничего. Сильная
 // гарантия — внутри kick.
+//
+// Этап 11: исключаемого ищет реестр — до входа в комнату, не изнутри неё:
+// реестр и шард не захватываются вложенно (sharded_chat.hpp).
 Response kick(Context& call, RoomName room, Nick target) {
-    const std::string& nick = call.session.nick;
-    require_member(call.store, room.name, nick);
+    const std::shared_ptr<User>& user = call.user();
+    const std::string nick = call.session.nick;
     if (target.name == nick) {
         throw ChatError("you cannot kick yourself (use /leave)");
     }
-    call.store.kick(room.name, target.name,
-                    notice(call.store, nick, nick + " kicked " + std::string(target.name)));
-    return ok("OK");
+    const std::shared_ptr<User> victim = call.chat.find_user(target.name);
+    return call.on_room(room.name, [&](ChatStore& shard) {
+        require_member(shard, room.name, user);
+        if (!victim) {
+            throw NotMemberError(std::string(room.name), std::string(target.name));
+        }
+        shard.kick(room.name, victim, notice(call.chat, nick, nick + " kicked " + std::string(target.name)));
+        return ok("OK");
+    });
 }
 
 // /rooms [after] [count]: страница комнат по алфавиту с числом живых
@@ -259,16 +334,33 @@ Response kick(Context& call, RoomName room, Nick target) {
 // подсказывает следующий запрос. Страница — upper_bound по упорядоченному
 // индексу имён и take, число участников — count_if, строки — transform:
 // ни одного ручного цикла.
+//
+// Этап 11: у каждого шарда своя страница; общая — слияние их по имени с тем
+// же размером. Число участников считается под замком шарда комнаты, пока
+// её страница собирается. Не снимок: шарды проходятся по одному.
 Response rooms(Context& call, std::optional<RoomName> after, std::optional<std::size_t> count) {
     const std::size_t size = count.value_or(default_rooms_page);
-    const auto page = call.store.room_page(after ? std::optional(after->name) : std::nullopt, size);
-    std::vector<std::string> lines;
-    lines.reserve(page.names.size() + 1);
-    std::ranges::transform(page.names, std::back_inserter(lines), [&call](const std::string& name) {
-        return std::format("{} ({})", name, call.store.live_members(name));
+    std::vector<std::pair<std::string, std::size_t>> found;
+    bool more = false;
+    call.chat.for_each_shard([&](std::size_t, const ChatStore& shard) {
+        const auto page = shard.room_page(after ? std::optional(after->name) : std::nullopt, size);
+        more = more || page.more;
+        for (const std::string& name : page.names) {
+            found.emplace_back(name, shard.live_members(name));
+        }
     });
-    if (page.more) {
-        lines.push_back(std::format("(more: /rooms {} {})", page.names.back(), size));
+    std::ranges::sort(found);
+    if (found.size() > size) {
+        found.resize(size);
+        more = true;
+    }
+    std::vector<std::string> lines;
+    lines.reserve(found.size() + 1);
+    std::ranges::transform(found, std::back_inserter(lines), [](const auto& room) {
+        return std::format("{} ({})", room.first, room.second);
+    });
+    if (more) {
+        lines.push_back(std::format("(more: /rooms {} {})", found.back().first, size));
     }
     return Reply::lines(lines, "(no rooms)");
 }
@@ -279,12 +371,32 @@ Response rooms(Context& call, std::optional<RoomName> after, std::optional<std::
 // idle в WHOIS у IRC. Время — монотонное, от часов хранилища (IClock):
 // тест сдвигает подставные часы и получает ответ мгновенно.
 Response whois(Context& call, Nick target) {
-    const auto idle = call.store.idle_time(target.name);
+    const auto idle = call.chat.with_registry([&](const ChatStore& registry) { return registry.idle_time(target.name); });
     if (!idle) {
         throw UnknownUserError(std::string(target.name));
     }
     return ok(std::format("{}, idle {}s", target.name,
                           std::chrono::duration_cast<std::chrono::seconds>(*idle).count()));
+}
+
+// --- Этап 11 ---------------------------------------------------------------
+
+// /archive #room: выгрузить историю комнаты в файл. Ответ — сразу, работа —
+// в фоне (Server::archive, std::promise); итог — командой /archived. Ролей
+// в чате нет, и выгрузить может любой вошедший — как и прочитать историю.
+Response archive(Context& call, RoomName room) {
+    static_cast<void>(call.user());
+    if (call.admin() == nullptr) {
+        throw ChatError("/archive is not available here");
+    }
+    return ok(call.admin()->start_archive(room.name) ? "archive started" : "archive already running");
+}
+
+Response archived(Context& call, RoomName room) {
+    if (call.admin() == nullptr) {
+        throw ChatError("/archived is not available here");
+    }
+    return ok(call.admin()->archive_status(room.name));
 }
 
 }  // namespace
@@ -307,15 +419,30 @@ const CommandRegistry<Context>& commands() {
             .register_command("/rooms", rooms)
             .register_command("/since", since)
             .register_command("/until", until)
-            .register_command("/whois", whois);
+            .register_command("/whois", whois)
+            .register_command("/archive", archive)
+            .register_command("/archived", archived);
         return table;
     }();
     return registry;
 }
 
-Response execute(ChatStore& store, Session& session, std::string_view line) {
-    Context call{store, session, nullptr};
+Response execute(ShardedChat& chat, Session& session, std::string_view line) {
+    Context call(chat, session);
     return commands().bind(line)(call);
+}
+
+// Однопоточный путь прошлых этапов — для тестов с одним хранилищем: на
+// время команды оно становится единственным шардом и реестром и
+// возвращается на место, даже если команда бросила.
+Response execute(ChatStore& store, Session& session, std::string_view line) {
+    ShardedChat one(std::move(store));
+    struct GiveBack {
+        ShardedChat& from;
+        ChatStore& to;
+        ~GiveBack() { to = std::move(from).release_single(); }
+    } const give_back{one, store};
+    return execute(one, session, line);
 }
 
 }  // namespace chat

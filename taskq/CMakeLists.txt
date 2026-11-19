@@ -67,7 +67,9 @@ add_library(taskq_application
     application/src/service.cpp
     application/src/handler.cpp)
 target_include_directories(taskq_application PUBLIC application/include)
-target_link_libraries(taskq_application PUBLIC taskq_domain PRIVATE taskq_warnings)
+# Этап 11: сервис запускает потоки (сборщик аренд, PURGE), пул — тоже.
+find_package(Threads REQUIRED)
+target_link_libraries(taskq_application PUBLIC taskq_domain Threads::Threads PRIVATE taskq_warnings)
 
 # Инфраструктура: индексы задач, файловый журнал, формат событий, адаптер Kafka и
 # точка сборки. Обёртка брокера — PRIVATE: её заголовок не виден ни одной
@@ -78,6 +80,7 @@ target_link_libraries(taskq_application PUBLIC taskq_domain PRIVATE taskq_warnin
 option(TASKQ_KAFKA "Build the Kafka event publisher and taskq_tail (needs lab_kafka)" ON)
 add_library(taskq_infrastructure
     infrastructure/src/log.cpp
+    infrastructure/src/async_log.cpp
     infrastructure/src/engines.cpp
     infrastructure/src/event_wire.cpp
     infrastructure/src/compose.cpp)
@@ -173,6 +176,11 @@ add_executable(taskq_alloc_tests tests/test_allocations.cpp tools/alloc_counter.
 target_include_directories(taskq_alloc_tests PRIVATE tools)
 target_link_libraries(taskq_alloc_tests PRIVATE taskq_core taskq_warnings GTest::gtest_main)
 
+# Этап 11: масштабирование по потокам — один мьютекс, шарды и shared_mutex;
+# индекс «номер → шард» из одной полосы и из 64 (docs/benchmarks.md).
+add_executable(taskq_bench_shards bench/bench_shards.cpp)
+target_link_libraries(taskq_bench_shards PRIVATE taskq_core taskq_warnings)
+
 # Этап 7: замеры контейнеров. Собираются всегда, запускаются руками и только
 # из оптимизированной сборки — цифры отладочной ничего не говорят. Результаты
 # и выводы — docs/benchmarks.md. Этап 8: замер движков, звёздочка с открытой
@@ -227,7 +235,13 @@ add_test(NAME taskq_core_knows_no_broker
 # требуют вовсе и проходят при остановленном стенде.
 if(TASKQ_KAFKA)
     find_path(TASKQ_RDKAFKA_MOCK_DIR librdkafka/rdkafka_mock.h HINTS ${RDKAFKA_INCLUDE_DIRS})
-    if(TASKQ_RDKAFKA_MOCK_DIR)
+    # Этап 11: под санитайзером потоков сквозной тест не собирается.
+    # librdkafka собрана без TSan, её фоновые потоки санитайзер не видит, и
+    # макет кластера падает внутри библиотеки — не в нашем коде. Гонки
+    # нашего кода санитайзер проверяет на остальных тестах.
+    if(TASKQ_RDKAFKA_MOCK_DIR AND CMAKE_CXX_FLAGS MATCHES "sanitize=thread")
+        message(STATUS "ThreadSanitizer: taskq_kafka_tests is not built (librdkafka is not instrumented)")
+    elseif(TASKQ_RDKAFKA_MOCK_DIR)
         add_executable(taskq_kafka_tests tests/test_kafka.cpp)
         target_include_directories(taskq_kafka_tests PRIVATE tests ${TASKQ_RDKAFKA_MOCK_DIR})
         target_link_libraries(taskq_kafka_tests PRIVATE taskq_core lab::kafka PkgConfig::RDKAFKA taskq_warnings
@@ -237,7 +251,22 @@ if(TASKQ_KAFKA)
     endif()
 endif()
 
+# Этап 11: многопоточные тесты — отдельной программой: синхронизация не
+# зависит от движка индекса, и прогонять их на каждом движке незачем.
+# Метка concurrency: ctest -L concurrency, в первую очередь под TSan. Тесты на
+# дедлок запускают дочерние процессы (tests/concurrency/child_process.hpp).
+add_executable(taskq_concurrency_tests
+    tests/concurrency/test_deadlock.cpp
+    tests/concurrency/test_state_race.cpp
+    tests/concurrency/test_load.cpp
+    tests/concurrency/test_reaper.cpp
+    tests/concurrency/test_pool.cpp
+    tests/concurrency/test_async_log.cpp)
+target_include_directories(taskq_concurrency_tests PRIVATE tests tests/concurrency)
+target_link_libraries(taskq_concurrency_tests PRIVATE taskq_core taskq_warnings GTest::gtest_main)
+
 include(GoogleTest)
+gtest_discover_tests(taskq_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
 gtest_discover_tests(taskq_tests)
 gtest_discover_tests(taskq_alloc_tests)
 gtest_discover_tests(taskq_integration_tests PROPERTIES LABELS integration)

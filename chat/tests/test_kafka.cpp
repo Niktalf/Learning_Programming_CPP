@@ -88,13 +88,13 @@ TEST(Kafka, EventsOfOneRoomKeepTheirOrder) {
     MockCluster cluster;
     cluster.topic("chat.order");
     {
-        chat::Server server = chat::make_server(config_for(cluster, "chat.order"));
-        chat::Session alice = server.login("alice");
-        chat::Session bob = server.login("bob");
+        const std::unique_ptr<chat::Server> server = chat::make_server(config_for(cluster, "chat.order"));
+        chat::Session alice = server->login("alice");
+        chat::Session bob = server->login("bob");
         for (const auto& [who, line] : std::vector<std::pair<chat::Session*, std::string>>{
                  {&alice, "/join #a"}, {&bob, "/join #b"}, {&alice, "/msg #a one"}, {&bob, "/join #a"},
                  {&bob, "/msg #a two"}, {&bob, "/msg #a,#b three"}, {&alice, "/who #a"}}) {
-            ASSERT_TRUE(server.handle(*who, line).ok) << line;
+            ASSERT_TRUE(server->handle(*who, line).ok) << line;
         }
         // Разрушение сервера разрушает издателя, а тот дожидается отправки.
     }
@@ -130,16 +130,16 @@ TEST(Kafka, CommandsWorkWhileBrokerIsDown) {
     MockCluster cluster;
     cluster.topic("chat.down");
     cluster.down();
-    chat::Server server = chat::make_server(config_for(cluster, "chat.down"));
-    chat::Session alice = server.login("alice");
-    ASSERT_TRUE(server.handle(alice, "/join #a").ok);
+    const std::unique_ptr<chat::Server> server = chat::make_server(config_for(cluster, "chat.down"));
+    chat::Session alice = server->login("alice");
+    ASSERT_TRUE(server->handle(alice, "/join #a").ok);
     const auto started = std::chrono::steady_clock::now();
     for (int i = 0; i < 100; ++i) {
-        ASSERT_TRUE(server.handle(alice, "/msg #a hello").ok);
+        ASSERT_TRUE(server->handle(alice, "/msg #a hello").ok);
     }
     // send не ходит в сеть: сто сообщений при лежащем брокере — мгновенно.
     EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
-    EXPECT_EQ(server.lost_events(), 0u);   // события ждут в очереди клиента
+    EXPECT_EQ(server->lost_events(), 0u);   // события ждут в очереди клиента
 }
 
 TEST(Kafka, FullQueueLosesEventsButKeepsMessages) {
@@ -148,14 +148,14 @@ TEST(Kafka, FullQueueLosesEventsButKeepsMessages) {
     cluster.down();
     chat::Config config = config_for(cluster, "chat.full");
     config.events->max_queued = 3;
-    chat::Server server = chat::make_server(config);
-    chat::Session alice = server.login("alice");
-    ASSERT_TRUE(server.handle(alice, "/join #a").ok);   // два события: вход и уведомление
+    const std::unique_ptr<chat::Server> server = chat::make_server(config);
+    chat::Session alice = server->login("alice");
+    ASSERT_TRUE(server->handle(alice, "/join #a").ok);   // два события: вход и уведомление
     for (int i = 0; i < 10; ++i) {
-        ASSERT_TRUE(server.handle(alice, "/msg #a hello").ok);   // отправителю не отказывают
+        ASSERT_TRUE(server->handle(alice, "/msg #a hello").ok);   // отправителю не отказывают
     }
-    EXPECT_EQ(server.lost_events(), 9u);
-    EXPECT_EQ(server.store().history("#a")->get().size(), 11u);
+    EXPECT_EQ(server->lost_events(), 9u);
+    EXPECT_EQ(server->chat().history_size("#a"), 11u);
 }
 
 TEST(Kafka, EmptyTopicIsRejectedAtStart) {
