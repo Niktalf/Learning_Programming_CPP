@@ -73,9 +73,10 @@ TEST(Cache, CachedCommandOutlivesNothingItBorrows) {
     // представление здесь было бы видно сразу.
     RequestCache cache;
     const auto request = cache.get("MSET alpha 1 beta 2");
-    kvs::Store store;
-    static_cast<void>(request->command()(store));
+    kvs::ShardedStore store;
+    kvs::Call call(store, request->text(), request->command().writes());
+    static_cast<void>(request->command()(call));
     static_cast<void>(cache.get("GET padding-to-move-memory-around"));
-    static_cast<void>(request->command()(store));
+    static_cast<void>(request->command()(call));
     EXPECT_EQ(store.size(), 2u);
 }

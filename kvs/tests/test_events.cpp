@@ -145,8 +145,10 @@ TEST(Events, PublisherFailureLosesEventButNotCommand) {
 TEST(Events, ServerWithoutPublisherRecordsNothing) {
     Server server;
     ASSERT_TRUE(server.handle("SET a 1").ok);
-    kvs::Store copy = server.store();
-    EXPECT_TRUE(copy.take_events().empty());
+    server.store().for_each_shard([](std::size_t, const kvs::Store& shard) {
+        kvs::Store copy = shard;
+        EXPECT_TRUE(copy.take_events().empty());
+    });
 }
 
 TEST(Events, StoreRecordsOnlyWhenAsked) {

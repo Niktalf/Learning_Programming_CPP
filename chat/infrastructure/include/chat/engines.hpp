@@ -81,6 +81,9 @@ public:
         users_.insert(std::move(node));
     }
     [[nodiscard]] std::size_t user_count() const noexcept override { return users_.size(); }
+    void for_each_user(const std::function<void(const std::string&, const UserPtr&)>& fn) override {
+        std::ranges::for_each(users_, [&fn](const auto& pair) { fn(pair.first, pair.second); });
+    }
 
 private:
     Map<Room> rooms_;
@@ -127,6 +130,9 @@ public:
         users_.erase(from);
     }
     [[nodiscard]] std::size_t user_count() const noexcept override { return users_.size(); }
+    void for_each_user(const std::function<void(const std::string&, const UserPtr&)>& fn) override {
+        users_.for_each([&fn](const std::string& nick, UserPtr& user) { fn(nick, user); });
+    }
 
 private:
     std::string_view name_;   // строковый литерал из make_chat_store

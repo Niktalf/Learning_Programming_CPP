@@ -36,11 +36,11 @@ TEST(Compose, JournalFileRecordsSentMessages) {
     const chat::testing::TempDir dir;
     const auto path = dir.file("chat.log");
     {
-        chat::Server server = chat::make_server(with_log(path));
-        chat::Session alice = server.login("alice");
-        static_cast<void>(server.handle(alice, "/join #a"));
-        static_cast<void>(server.handle(alice, "/msg #a hello"));
-        static_cast<void>(server.handle(alice, "/msg #absent lost"));
+        const std::unique_ptr<chat::Server> server = chat::make_server(with_log(path));
+        chat::Session alice = server->login("alice");
+        static_cast<void>(server->handle(alice, "/join #a"));
+        static_cast<void>(server->handle(alice, "/msg #a hello"));
+        static_cast<void>(server->handle(alice, "/msg #absent lost"));
     }
     EXPECT_EQ(lines_of(path), (std::vector<std::string>{"#a\talice\thello"}));
 }
@@ -56,7 +56,7 @@ TEST(Compose, EngineAndCapacityFromConfig) {
     chat::Config config;
     config.engine = chat::EngineKind::Open;
     config.history_capacity = 2;
-    chat::Server server = chat::make_server(config);
-    EXPECT_EQ(server.store().engine_name(), "open");
-    EXPECT_EQ(server.store().history_capacity(), 2u);
+    const std::unique_ptr<chat::Server> server = chat::make_server(config);
+    EXPECT_EQ(server->chat().engine_name(), "open");
+    EXPECT_EQ(server->chat().history_capacity(), 2u);
 }

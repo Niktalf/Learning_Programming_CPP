@@ -1,52 +1,127 @@
 #include "chat/server.hpp"
 
+#include <array>
+#include <condition_variable>
 #include <exception>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <utility>
+#include <vector>
 
-#include "chat/errors.hpp"
 #include "chat/commands.hpp"
+#include "chat/errors.hpp"
 #include "chat/input_line.hpp"
 #include "chat/reply.hpp"
 
 namespace chat {
 
+Server::Server(ChatStore store, std::unique_ptr<ILogSink> log, std::unique_ptr<IEventPublisher> events,
+               std::unique_ptr<IArchiveSink> archive)
+    : chat_(std::move(store)), log_(std::move(log)), events_(std::move(events)), archive_(std::move(archive)) {
+    // Потоков ещё нет: сервер виден только этому конструктору.
+    chat_.record_events(events_ != nullptr);
+}
+
+Server::Server(std::vector<ChatStore> shards, ChatStore registry, std::unique_ptr<ILogSink> log,
+               std::unique_ptr<IEventPublisher> events, std::unique_ptr<IArchiveSink> archive)
+    : chat_(std::move(shards), std::move(registry)), log_(std::move(log)), events_(std::move(events)),
+      archive_(std::move(archive)) {
+    chat_.record_events(events_ != nullptr);
+}
+
+// Сначала остановить потоки — сборщик и выгрузки, — потом разрушать
+// остальное. Сборщик просыпается по запросу остановки сразу, выгрузки
+// дописывают свой файл.
+Server::~Server() {
+    sweeper_ = std::jthread();
+    // Потоки выгрузок забираются под замком, а присоединяются — без него:
+    // последним действием выгрузка берёт archive_mutex_, и ждать её под ним
+    // значило бы ждать вечно.
+    std::map<std::string, std::jthread, std::less<>> finishing;
+    {
+        const std::lock_guard lock(archive_mutex_);
+        finishing.swap(archivers_);
+    }
+}
+
 Session Server::login(std::string nick) {
-    store_.register_user(nick);   // занятый ник — NicknameTakenError
-    return Session{std::move(nick)};
+    // Занятый ник — NicknameTakenError. Сессия получает пользователя сразу:
+    // дальше реестр ей не нужен (sharded_chat.hpp).
+    std::shared_ptr<User> user = chat_.with_registry([&](ChatStore& registry) { return registry.register_user(nick); });
+    return Session{std::move(nick), std::move(user)};
 }
 
 void Server::logout(const Session& session) {
-    store_.release_user(session.nick);
-    publish_events();   // уход из комнат — UserLeft
+    std::shared_ptr<User> user = session.user ? session.user : chat_.find_user(session.nick);
+    if (user && user->connected()) {
+        disconnect(user);
+    }
+}
+
+// Сначала комнаты, потом реестр. В обратном порядке, пока пользователь
+// ещё в комнатах, но уже не в реестре, /who показал бы его, а /whois — нет.
+// И только так нет двойных событий, когда реестр и шард — одно хранилище:
+// release_user выдаёт UserLeft за комнаты, где пользователь ещё числится, а
+// после depart он не числится нигде.
+void Server::disconnect(const std::shared_ptr<User>& user) {
+    user->disconnect();
+    chat_.for_each_shard([&](std::size_t, ChatStore& shard) {
+        shard.depart(user);
+        publish_events(shard);
+    });
+    const std::string nick = user->nick();
+    chat_.with_registry([&](ChatStore& registry) {
+        registry.release_user(nick);
+        publish_events(registry);
+    });
 }
 
 Response Server::handle(Session& session, std::string line) {
     const InputLine input{std::move(line)};
-    store_.touch(session.nick);
+    // Отметка активности: сессия держит пользователя, и реестр для этого не
+    // нужен; отметка — atomic у самого пользователя.
+    if (const std::shared_ptr<User> user = session.user ? session.user : chat_.find_user(session.nick)) {
+        user->touch(chat_.clock().now());
+    }
     try {
-        // Журнал пишет сам обработчик /msg: только он знает, что
-        // отправлено. Сервер лишь даёт ему журнал, если тот ведётся.
-        Context call{store_, session, log_.get()};
-        Response response = commands().bind(input.view())(call);
-        publish_events();
-        return response;
+        // Этап 11: команда получает шарды и крючок фиксации. Журнал и
+        // события — в publish и journal, под замком шарда, пока порядок
+        // сообщений ещё определён.
+        Context call(chat_, session, this, this);
+        return commands().bind(input.view())(call);
     } catch (...) {
-        // Команды хранилища дают сильную гарантию, и неудачная команда
-        // событий не оставляет. Но если журнал бросил после отправки,
-        // сообщение в комнате уже есть — и событие о нём уходит.
-        publish_events();
         // catch (...) допустим только здесь, на самой внешней границе, и
         // только с осмысленным ответом. Формат ответа — дело Reply (этап 9).
         return Reply::error(std::current_exception());
     }
 }
 
-void Server::publish_events() noexcept {
-    if (!events_) {
+// Под замком шарда: только очереди в памяти. Файл журнала пишет поток
+// AsyncLogSink, в сеть ходит поток клиента брокера — ни один из них ни
+// одного нашего замка не держит (docs/concurrency.md).
+void Server::journal(std::string_view record) {
+    if (log_) {
+        const std::lock_guard lock(journal_mutex_);
+        log_->append(record);
+    }
+}
+
+void Server::publish(std::span<ChatStore* const> shards) {
+    for (ChatStore* const shard : shards) {
+        publish_events(*shard);
+    }
+}
+
+void Server::publish_events(ChatStore& shard) noexcept {
+    if (!events_ || !shard.has_events()) {
         return;
     }
-    for (const DomainEvent& event : store_.take_events()) {
+    const std::lock_guard lock(events_mutex_);
+    for (const DomainEvent& event : shard.take_events()) {
         try {
             events_->publish(event);
         } catch (...) {
@@ -54,9 +129,137 @@ void Server::publish_events() noexcept {
             // теряется, команда остаётся выполненной. Сообщение уже в
             // комнате, и отказывать отправителю из-за брокера сервер не
             // будет.
-            ++lost_events_;
+            lost_events_.fetch_add(1);
         }
     }
+}
+
+// --- Этап 11: сборщик неактивных сессий -----------------------------------
+
+std::optional<std::size_t> Server::sweep(std::chrono::steady_clock::duration timeout) {
+    // Balking: exchange атомарно ставит флаг и возвращает прежнее значение.
+    // Прежнее true — проход уже идёт, и этот вызов отказывается, ни на чём
+    // не блокируясь. Проверить флаг и потом поставить двумя операциями было
+    // бы гонкой: оба потока прочли бы false.
+    if (sweeping_.exchange(true)) {
+        return std::nullopt;
+    }
+    struct Reset {
+        std::atomic<bool>& flag;
+        ~Reset() { flag.store(false); }
+    } const reset{sweeping_};
+
+    // Кого отключать — решает реестр под своим мьютексом; отключение —
+    // по одному, шард за шардом, без вложенных захватов.
+    const std::vector<std::shared_ptr<User>> idle =
+        chat_.with_registry([&](ChatStore& registry) { return registry.idle_longer_than(timeout); });
+    std::size_t dropped = 0;
+    for (const std::shared_ptr<User>& user : idle) {
+        // Между списком и отключением пользователь мог выйти сам или
+        // проявиться: тогда его не трогаем.
+        if (user->connected() && chat_.clock().now() - user->last_active() > timeout) {
+            disconnect(user);
+            ++dropped;
+        }
+    }
+    timed_out_.fetch_add(dropped);
+    return dropped;
+}
+
+void Server::start_sweeper(std::chrono::milliseconds period, std::chrono::steady_clock::duration timeout) {
+    // Присваивание jthread останавливает и дожидается прежнего сборщика.
+    sweeper_ = std::jthread([this, period, timeout](std::stop_token stop) {
+        // Спит на условной переменной до таймаута или до запроса остановки —
+        // что раньше. condition_variable_any::wait_for со stop_token (C++20)
+        // будит ожидание по остановке сразу; со sleep_for и флагом остановка
+        // ждала бы конца периода.
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            if (wake.wait_for(lock, stop, period, [&stop] { return stop.stop_requested(); })) {
+                break;
+            }
+            lock.unlock();   // сборка идёт без этого мьютекса
+            static_cast<void>(sweep(timeout));
+            lock.lock();
+        }
+    });
+}
+
+// --- Этап 11: выгрузка истории ---------------------------------------------
+
+// Асинхронный результат через std::promise: поток выгрузки кладёт в него
+// путь к файлу, вызывающий получает future сразу.
+//
+// Почему не std::async(f) с политикой по умолчанию. Политика по умолчанию —
+// async | deferred, и реализация вправе выбрать deferred: тогда выгрузка
+// выполнится синхронно в том потоке, который позовёт get(), — то есть
+// никогда, если результат не спросят. Асинхронность была бы мнимой, и
+// какой она окажется, решала бы стандартная библиотека. Вдобавок
+// деструктор future от std::async ждёт окончания работы: забытый future
+// превращает «выгрузить в фоне» в «выгрузить прямо здесь».
+std::future<std::string> Server::archive(std::string_view room) {
+    if (!archive_) {
+        throw ChatError("archive is not configured (start with --archive=DIR)");
+    }
+    // Копия истории — строки, собранные под замком шарда, и только копия:
+    // файл пишется потом, в другом потоке, без замков чата. Именно строки,
+    // а не Entry: Entry — ссылка в кольцевой буфер, и после замка её слот
+    // может занять другое сообщение.
+    std::vector<std::string> lines = chat_.with_room_shared(room, [&](const ChatStore& shard) {
+        const auto entries =
+            shard.history_where(room, [](const MessagePtr&) { return true; }, shard.history_capacity());
+        if (!entries) {
+            throw UnknownRoomError(std::string(room));
+        }
+        std::vector<std::string> copy;
+        copy.reserve(entries->size());
+        for (const ChatStore::Entry& entry : *entries) {
+            copy.push_back(Reply::message_line(entry, true));
+        }
+        return copy;
+    });
+
+    const std::lock_guard lock(archive_mutex_);
+    if (archiving_.contains(room)) {
+        return {};   // эта комната уже выгружается
+    }
+    archiving_.emplace(room);
+    std::promise<std::string> promise;
+    std::future<std::string> result = promise.get_future();
+    // Присваивание дожидается прежнего потока этой комнаты. Он закончил:
+    // комнаты нет в archiving_, а убирает её он сам последним действием под
+    // этим мьютексом, — так что ждать здесь нечего, и замок не держит его.
+    archivers_[std::string(room)] = std::jthread([this, name = std::string(room), lines = std::move(lines),
+                                                  promise = std::move(promise)]() mutable {
+        std::string outcome;
+        try {
+            std::string path = archive_->write(name, lines);
+            outcome = "archived to " + path;
+            promise.set_value(std::move(path));
+        } catch (const std::exception& e) {
+            outcome = std::string("archive failed: ") + e.what();
+            promise.set_exception(std::current_exception());
+        }
+        const std::lock_guard done(archive_mutex_);
+        archiving_.erase(name);
+        archived_.insert_or_assign(name, std::move(outcome));
+    });
+    return result;
+}
+
+bool Server::start_archive(std::string_view room) {
+    return archive(room).valid();
+}
+
+std::string Server::archive_status(std::string_view room) {
+    const std::lock_guard lock(archive_mutex_);
+    if (archiving_.contains(room)) {
+        return "archive running";
+    }
+    const auto it = archived_.find(room);
+    return it == archived_.end() ? "no archive yet" : it->second;
 }
 
 }  // namespace chat

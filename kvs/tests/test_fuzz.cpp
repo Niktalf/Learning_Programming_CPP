@@ -63,6 +63,13 @@ bool memory_accounting_holds(const kvs::Store& store) {
     return total == store.used_bytes();
 }
 
+// Этап 11: учёт сходится в каждом шарде.
+bool memory_accounting_holds(const kvs::ShardedStore& store) {
+    bool holds = true;
+    store.for_each_shard([&holds](std::size_t, const kvs::Store& shard) { holds = holds && memory_accounting_holds(shard); });
+    return holds;
+}
+
 void feed(kvs::Server& server, std::string line) {
     const std::string copy = line;   // для сообщения об ошибке: line переедет
     const kvs::Response response = server.handle(std::move(line));

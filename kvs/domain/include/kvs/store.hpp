@@ -8,6 +8,7 @@
 #include <functional>
 #include <generator>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -80,8 +81,9 @@ public:
     // Копия — глубокая: движок клонируется (на копии стоит MSET), диапазонный
     // индекс копируется. Перемещение — передача владения движком.
     BasicStore(const BasicStore& other)
-        : engine_(other.engine_->clone()), ordered_(other.ordered_), budget_(other.budget_),
-          clock_(other.clock_), tick_(other.tick_), events_(other.events_), recording_(other.recording_) {}
+        : engine_(other.engine_->clone()), ordered_(other.ordered_), deadlines_(other.deadlines_),
+          budget_(other.budget_), clock_(other.clock_), tick_(other.tick_), events_(other.events_),
+          recording_(other.recording_) {}
     BasicStore& operator=(const BasicStore& other) {
         BasicStore copy(other);
         swap(*this, copy);
@@ -124,6 +126,10 @@ public:
         if (existing == nullptr) {
             indexed = ordered_.insert(key).first;   // может бросить — ничего не изменено
         }
+        // Этап 11: перезапись снимает срок жизни, как SET у Redis. Позиция
+        // ищется до перемещения ключа, удаляется — после фиксации, без
+        // исключений.
+        const auto deadline = deadlines_.find(key);
         try {
             engine_->put(std::move(key), std::move(entry));
         } catch (...) {
@@ -133,6 +139,9 @@ public:
             throw;
         }
         budget_.commit(next_used);
+        if (deadline != deadlines_.end()) {
+            deadlines_.erase(deadline);
+        }
         ++tick_;
         emit(std::move(event));
     }
@@ -536,6 +545,7 @@ public:
     friend void swap(BasicStore& a, BasicStore& b) noexcept {
         a.engine_.swap(b.engine_);
         a.ordered_.swap(b.ordered_);
+        a.deadlines_.swap(b.deadlines_);
         std::swap(a.budget_, b.budget_);
         std::swap(a.clock_, b.clock_);
         std::swap(a.tick_, b.tick_);
@@ -546,20 +556,82 @@ public:
     template <KeyLike K>
     bool del(const K& key) {
         const std::string_view name = key_view(key);
-        const Entry* const entry = engine_->find(name);
-        if (entry == nullptr) {
+        if (engine_->find(name) == nullptr) {
             return false;
         }
-        std::optional<DomainEvent> event = prepare_event([&] { return KeyDeleted{std::string(name)}; });
-        budget_.commit(budget_.after(name.size() + entry->value.size(), 0));
-        // Сначала индекс: ключ name может смотреть в строку, которую
-        // уничтожит удаление из движка.
-        if (const auto it = ordered_.find(name); it != ordered_.end()) {
-            ordered_.erase(it);
-        }
-        engine_->erase(name);
-        emit(std::move(event));
+        remove(name, prepare_event([&] { return KeyDeleted{std::string(name)}; }));
         return true;
+    }
+
+    // --- Этап 11: срок жизни ключа (EXPIRE) ---------------------------------
+    //
+    // Срок — момент монотонных часов хранилища (IClock): тест сдвигает
+    // подставные часы и проверяет истечение мгновенно. Сроки лежат отдельно
+    // от записей, в таблице «ключ → момент», и в ней только ключи со сроком:
+    // сборщику не нужно обходить всё хранилище, чтобы найти просроченное.
+    //
+    // Удаляет просроченное сборщик (collect_expired), а не чтение: ключ со
+    // вышедшим сроком виден до ближайшей сборки, то есть не дольше периода
+    // сборщика. У Redis к этому добавлена ленивая проверка при каждом
+    // обращении; здесь её нет, чтобы не трогать каждую операцию чтения
+    // (docs/concurrency.md).
+    //
+    // false — ключа нет. Срок ≤ 0 удаляет ключ при ближайшей сборке.
+    template <KeyLike K>
+    bool expire(const K& key, std::chrono::steady_clock::duration ttl) {
+        const std::string_view name = key_view(key);
+        if (engine_->find(name) == nullptr) {
+            return false;
+        }
+        const auto at = clock_->now() + ttl;
+        if (const auto it = deadlines_.find(name); it != deadlines_.end()) {
+            it->second = at;
+        } else {
+            deadlines_.emplace(std::string(name), at);   // может бросить — ничего не изменено
+        }
+        return true;
+    }
+
+    // Сколько осталось жить ключу. Пусто — ключа нет или срока нет; отличает
+    // их contains. Ноль — срок вышел, ключ ждёт сборщика.
+    template <KeyLike K>
+    [[nodiscard]] std::optional<std::chrono::steady_clock::duration> ttl(const K& key) const {
+        const auto it = deadlines_.find(key_view(key));
+        if (it == deadlines_.end()) {
+            return std::nullopt;
+        }
+        return std::max(it->second - clock_->now(), std::chrono::steady_clock::duration::zero());
+    }
+
+    [[nodiscard]] std::size_t expiring() const noexcept { return deadlines_.size(); }
+
+    // Удалить ключи с вышедшим сроком, не больше limit за вызов. Возвращает
+    // удалённые ключи — Server запишет их в журнал как DEL. Каждый удалённый
+    // ключ даёт KeyExpired, а не KeyDeleted: подписчику важно отличить
+    // удаление по команде от истечения.
+    //
+    // Сильная гарантия: всё, что выделяет память, — список ключей и их
+    // события — готовится до первого удаления, а удаления не бросают. Если
+    // бросить по-другому — удалить и сразу готовить событие следующего, —
+    // бросок на k-м ключе оставил бы первые k − 1 удалёнными, и вернуть их
+    // вызывающему было бы уже нечем.
+    std::vector<std::string> collect_expired(std::size_t limit = static_cast<std::size_t>(-1)) {
+        const auto now = clock_->now();
+        std::vector<std::string> expired;
+        std::vector<std::optional<DomainEvent>> prepared;
+        for (const auto& [key, at] : deadlines_) {
+            if (expired.size() == limit) {
+                break;
+            }
+            if (at <= now) {
+                expired.push_back(key);
+                prepared.push_back(prepare_event([&] { return KeyExpired{key}; }));
+            }
+        }
+        for (std::size_t i = 0; i < expired.size(); ++i) {
+            remove(expired[i], std::move(prepared[i]));
+        }
+        return expired;
     }
 
     // --- Этап 10: доменные события ------------------------------------------
@@ -603,6 +675,24 @@ public:
     }
 
 private:
+    // Удаление существующего ключа и выдача подготовленного события. Только
+    // операции, которые не бросают: учёт, удаление из индекса, сроков и
+    // движка.
+    void remove(std::string_view name, std::optional<DomainEvent> event) noexcept {
+        const Entry* const entry = engine_->find(name);
+        budget_.commit(budget_.after(name.size() + entry->value.size(), 0));
+        // Сначала индекс и сроки: name может смотреть в строку, которую
+        // уничтожит удаление из движка.
+        if (const auto it = ordered_.find(name); it != ordered_.end()) {
+            ordered_.erase(it);
+        }
+        if (const auto it = deadlines_.find(name); it != deadlines_.end()) {
+            deadlines_.erase(it);
+        }
+        engine_->erase(name);
+        emit(std::move(event));
+    }
+
     // Событие, подготовленное к выдаче: место в очереди уже есть, поэтому
     // emit не выделяет памяти и не бросает. Пусто — события не пишутся, и
     // тогда make не вызывается вовсе: хранилище без подписчиков не платит
@@ -655,6 +745,9 @@ private:
 
     EnginePtr engine_;
     Ordered ordered_;
+    // Этап 11: сроки жизни — только ключи, у которых срок есть. В учёт
+    // объёма не входят, как и диапазонный индекс.
+    std::map<std::string, std::chrono::steady_clock::time_point, std::less<>> deadlines_;
     MemoryBudget budget_;
     const IClock* clock_;     // монотонные часы — не во владении (этап 9)
     std::uint64_t tick_ = 0;  // логические часы версий: +1 на каждую запись

@@ -78,6 +78,13 @@ const std::vector<std::string>& valid_commands() {
 }
 
 // Инварианты хранилища. Каждый провал — дефект, а не отказ.
+void check_invariants(const chat::ChatStore& store);
+
+// Этап 11: инварианты — в каждом шарде.
+void check_invariants(const chat::ShardedChat& chat) {
+    chat.for_each_shard([](std::size_t, const chat::ChatStore& shard) { check_invariants(shard); });
+}
+
 void check_invariants(const chat::ChatStore& store) {
     store.for_each_room([&store](const std::string& room, const chat::History& history) {
         EXPECT_FALSE(chat::room_name_problem(room).has_value()) << "bad room: " << room;
@@ -105,7 +112,7 @@ void check_invariants(const chat::ChatStore& store) {
 struct Arena {
     chat::Server server;
     chat::Session session = server.login("fuzzer");
-    const chat::ChatStore& store = server.store();
+    const chat::ShardedChat& store = server.chat();
 
     Arena() {
         for (const char* const line : {"/join #general", "/join #a", "/join #b",

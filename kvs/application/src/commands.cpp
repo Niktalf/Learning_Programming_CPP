@@ -1,6 +1,7 @@
 #include "kvs/commands.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "kvs/call.hpp"
 #include "kvs/errors.hpp"
 #include "kvs/ivalue.hpp"
 #include "kvs/lexer.hpp"
@@ -65,6 +67,13 @@ namespace {
 
 // --- Обработчики. Первый параметр — хранилище, остальные — аргументы
 // команды; реестр разбирает их по типам параметров сам. -------------------
+//
+// Этап 11: обработчик команды с одним ключом получает шард этого ключа —
+// обычное хранилище прошлых этапов, — и весь обработчик выполняется под
+// замком шарда (keyed, ниже). Поэтому INCR — чтение и запись — атомарен:
+// между lookup и set другой поток в этот шард не войдёт. Без замка на всю
+// команду два INCR из двух потоков прочитали бы одно значение и записали
+// одно и то же — потерянное обновление.
 
 Response set_value(Store& store, std::string_view key, std::string_view value) {
     store.set(std::string(key), Value(value));
@@ -85,8 +94,12 @@ Response delete_key(Store& store, std::string_view key) {
 // EXISTS key [key ...]: сколько из названных ключей есть в хранилище, как в
 // Redis. Этап 8: подсчёт — count_if, а не цикл со счётчиком. Повтор ключа
 // считается повторно — тоже как в Redis.
-Response exists(Store& store, std::string_view first, Rest more) {
-    const auto present = [&store](std::string_view key) { return store.contains(key); };
+//
+// Этап 11: ключи в разных шардах, и каждый проверяется под своим замком по
+// очереди. Ответ — не снимок: между проверками ключ мог появиться или
+// исчезнуть. Тот же ответ дал бы Redis Cluster.
+Response exists(Call& call, std::string_view first, Rest more) {
+    const auto present = [&call](std::string_view key) { return call.store().contains(key); };
     const auto count = (present(first) ? 1 : 0) + std::ranges::count_if(more.tokens, present);
     return ok(std::to_string(count));
 }
@@ -115,7 +128,14 @@ Response increment(Store& store, std::string_view key, std::optional<std::int64_
 
 // MSET k1 v1 k2 v2 ...: пар сколько угодно, поэтому Rest. Чётность — правило
 // команды, а не формы аргументов, и проверяется здесь.
-Response set_many(Store& store, Rest tokens) {
+//
+// Этап 11: ключи в разных шардах. Все их шарды захватываются разом — в
+// порядке номеров (BasicShardedStore::with_keys, тесты Deadlock.*). Сильная
+// гарантия прежняя, но копируется уже не всё хранилище, а только задетые
+// шарды: каждый получает свои пары на копии, и лишь когда все копии
+// построены, они меняются местами с оригиналами — обменом, который не
+// бросает. Предел объёма шарда отверг пару — не изменился ни один шард.
+Response set_many(Call& call, Rest tokens) {
     if (tokens.tokens.size() % 2 != 0) {
         throw ParseError("MSET expects key-value pairs", std::string(tokens.tokens.back()));
     }
@@ -131,8 +151,29 @@ Response set_many(Store& store, Rest tokens) {
         // (tests/test_emplace.cpp показывает разницу на Traced).
         pairs.emplace_back(pair[0], pair[1]);
     }
-    store.mset(pairs);
-    return ok("OK");
+    std::vector<std::string_view> keys;
+    keys.reserve(pairs.size());
+    for (const auto& [key, value] : pairs) {
+        keys.push_back(key);
+    }
+    return call.on_keys(keys, [&](ShardedStore::Locked& locked) {
+        // Копия каждого задетого шарда — на копии все его пары, в исходном
+        // порядке: MSET a 1 a 2 оставляет 2.
+        std::vector<Store> next;
+        next.reserve(locked.indices().size());
+        for (const std::size_t index : locked.indices()) {
+            next.push_back(locked.shard(index));
+        }
+        for (const auto& [key, value] : pairs) {
+            const auto position = std::ranges::lower_bound(locked.indices(), call.store().shard_of(key));
+            next[static_cast<std::size_t>(position - locked.indices().begin())].set(key, value);
+        }
+        // Точка невозврата: дальше только обмены, а они noexcept.
+        for (std::size_t i = 0; i < next.size(); ++i) {
+            swap(locked.shard(locked.indices()[i]), next[i]);
+        }
+        return ok("OK");
+    });
 }
 
 // --- Этап 7: списки ------------------------------------------------------
@@ -226,9 +267,19 @@ Response list_range(Store& store, std::string_view key, std::int64_t start, std:
     return Reply::lines(as_list(key, value->get()).range(start, stop));
 }
 
-Response list_keys(Store& store, std::optional<std::string_view> pattern,
-                   std::optional<std::size_t> limit) {
-    return Reply::lines(store.keys(pattern.value_or("*"), limit.value_or(default_keys_limit)));
+// Этап 11: KEYS, SCAN, KEYSRANGE и MEMORY обходят шарды по одному
+// (for_each_shard): ответ собирается из шардов, каждый из которых был
+// захвачен ненадолго. Снимком всего хранилища он не является.
+Response list_keys(Call& call, std::optional<std::string_view> pattern, std::optional<std::size_t> limit) {
+    const std::size_t wanted = limit.value_or(default_keys_limit);
+    std::vector<std::string> found;
+    call.store().for_each_shard([&](std::size_t, const Store& shard) {
+        if (found.size() < wanted) {
+            std::vector<std::string> part = shard.keys(pattern.value_or("*"), wanted - found.size());
+            std::ranges::move(part, std::back_inserter(found));
+        }
+    });
+    return Reply::lines(found);
 }
 
 // --- Этап 8: SCAN и KEYSRANGE --------------------------------------------
@@ -236,12 +287,24 @@ Response list_keys(Store& store, std::optional<std::string_view> pattern,
 // SCAN cursor [pattern] [count]: первая строка ответа — курсор следующей
 // страницы, 0 — конец обхода; дальше — ключи страницы. count — сколько
 // корзин посмотреть за вызов, по умолчанию 10.
-Response scan_keys(Store& store, std::size_t cursor, std::optional<std::string_view> pattern,
+//
+// Этап 11: курсор помнит и шард, и позицию в нём: курсор = позиция · N +
+// номер шарда. Шард дочитан (его курсор вернулся в 0) — следующий вызов
+// начинает следующий шард; дочитан последний — курсор 0, обход окончен.
+// При одном шарде курсор совпадает с прежним.
+Response scan_keys(Call& call, std::size_t cursor, std::optional<std::string_view> pattern,
                    std::optional<std::size_t> count) {
-    const auto page = store.scan_page(cursor, count.value_or(10), pattern.value_or("*"));
+    const std::size_t shards = call.store().shard_count();
+    const std::size_t shard = cursor % shards;
+    const auto page = call.shards().with_shard(shard, [&](const Store& store) {
+        return store.scan_page(cursor / shards, count.value_or(10), pattern.value_or("*"));
+    });
+    const std::size_t next = page.next_cursor != 0  ? page.next_cursor * shards + shard
+                             : shard + 1 < shards ? shard + 1
+                                                  : 0;
     // Курсор — первой строкой, ключи — следующими: курсор впереди всего
     // диапазона, и склейка — Reply::lines.
-    const std::string cursor_line = std::format("{}", page.next_cursor);
+    const std::string cursor_line = std::format("{}", next);
     std::vector<std::string_view> lines{cursor_line};
     lines.insert(lines.end(), page.keys.begin(), page.keys.end());
     return Reply::lines(lines);
@@ -249,9 +312,24 @@ Response scan_keys(Store& store, std::size_t cursor, std::optional<std::string_v
 
 // KEYSRANGE from to [limit]: ключи от from до to включительно в порядке
 // строк — по упорядоченному индексу.
-Response keys_range(Store& store, std::string_view from, std::string_view to,
-                    std::optional<std::size_t> limit) {
-    return Reply::lines(store.keys_range(from, to, limit.value_or(default_keys_limit)));
+//
+// Этап 11: у каждого шарда свой упорядоченный индекс. Каждый отдаёт до
+// limit первых ключей диапазона, и общий ответ — их слияние с тем же
+// пределом: первые limit ключей всего хранилища заведомо среди них.
+Response keys_range(Call& call, std::string_view from, std::string_view to, std::optional<std::size_t> limit) {
+    const std::size_t wanted = limit.value_or(default_keys_limit);
+    std::vector<std::string> merged;
+    call.store().for_each_shard([&](std::size_t, const Store& shard) {
+        std::vector<std::string> part = shard.keys_range(from, to, wanted);
+        std::vector<std::string> both;
+        both.reserve(merged.size() + part.size());
+        std::ranges::merge(std::move(merged), std::move(part), std::back_inserter(both));
+        if (both.size() > wanted) {
+            both.resize(wanted);
+        }
+        merged = std::move(both);
+    });
+    return Reply::lines(merged);
 }
 
 Response version_of(Store& store, std::string_view key) {
@@ -295,9 +373,11 @@ Response get_and_set(Store& store, std::string_view key, std::string_view value)
 // консольный клиент сам, мимо реестра, дотягиваясь до хранилища через
 // сервер (закон Деметры, docs/audit.md, запись 8): по сети её не было бы
 // вовсе. Текст ответа прежний.
-Response memory(Store& store) {
-    const auto limit = store.memory_limit();
-    return ok(std::format("used {} bytes, limit {}", store.used_bytes(),
+//
+// Этап 11: сумма по шардам; предел — сумма пределов шардов.
+Response memory(Call& call) {
+    const auto limit = call.store().memory_limit();
+    return ok(std::format("used {} bytes, limit {}", call.store().used_bytes(),
                           limit ? std::format("{} bytes", *limit) : std::string("none")));
 }
 
@@ -312,43 +392,113 @@ Response idle_time(Store& store, std::string_view key) {
     return ok(std::format("{}", std::chrono::duration_cast<std::chrono::seconds>(*idle).count()));
 }
 
+// --- Этап 11 ---------------------------------------------------------------
+
+// EXPIRE key seconds: срок жизни ключа. 1 — срок поставлен, 0 — ключа нет,
+// как у Redis. Ключ удалит сборщик (Server::sweep), не позже чем через период
+// сборщика после срока.
+Response expire(Store& store, std::string_view key, std::int64_t seconds) {
+    return ok(store.expire(key, std::chrono::seconds(seconds)) ? "1" : "0");
+}
+
+// TTL key: секунд до истечения; -1 — срока нет, -2 — ключа нет, как у Redis.
+Response time_to_live(Store& store, std::string_view key) {
+    if (!store.contains(key)) {
+        return ok("-2");
+    }
+    const auto left = store.ttl(key);
+    return ok(left ? std::format("{}", std::chrono::ceil<std::chrono::seconds>(*left).count()) : "-1");
+}
+
+// COMPACT: внеочередная сборка просроченных ключей во всех шардах. Ответ —
+// сразу, работа — в фоне (Server::start_compaction, std::promise); результат —
+// командой COMPACTION. Если сборка уже идёт, вторая не запускается.
+Response compact(Call& call) {
+    if (call.admin() == nullptr) {
+        throw KvError("COMPACT is not available here");
+    }
+    return ok(call.admin()->start_compaction() ? "compaction started" : "compaction already running");
+}
+
+Response compaction(Call& call) {
+    if (call.admin() == nullptr) {
+        throw KvError("COMPACTION is not available here");
+    }
+    return ok(call.admin()->compaction_status());
+}
+
+// Обработчик команды с одним ключом — под замком шарда этого ключа.
+// Ключ — первый аргумент команды; остальные передаются как есть. Сигнатура
+// обёртки выводится из сигнатуры обработчика, и реестр по ней по-прежнему
+// сам выводит арность и типы аргументов.
+template <class... Args>
+[[nodiscard]] auto keyed(Response (*handler)(Store&, std::string_view, Args...)) {
+    return [handler](Call& call, std::string_view key, Args... args) {
+        return call.on_key(key, [&](Store& shard) { return handler(shard, key, args...); });
+    };
+}
+
 }  // namespace
 
-const CommandRegistry<Store>& commands() {
+const CommandRegistry<Call>& commands() {
     // Реестр строится один раз, при первом обращении; инициализация
     // локальной статической переменной потокобезопасна по стандарту.
-    static const CommandRegistry<Store> registry = [] {
-        CommandRegistry<Store> table;
-        table.add("SET", Effect::Writes, set_value)
-            .add("GET", Effect::Reads, get_value)
-            .add("DEL", Effect::Writes, delete_key)
+    static const CommandRegistry<Call> registry = [] {
+        CommandRegistry<Call> table;
+        table.add("SET", Effect::Writes, keyed(set_value))
+            .add("GET", Effect::Reads, keyed(get_value))
+            .add("DEL", Effect::Writes, keyed(delete_key))
             .add("EXISTS", Effect::Reads, exists)
-            .add("TYPE", Effect::Reads, type_of)
-            .add("INCR", Effect::Writes, increment)
+            .add("TYPE", Effect::Reads, keyed(type_of))
+            .add("INCR", Effect::Writes, keyed(increment))
             .add("MSET", Effect::Writes, set_many)
-            .add("LPUSH", Effect::Writes, push_front)
-            .add("RPUSH", Effect::Writes, push_back)
-            .add("LPOP", Effect::Writes, pop_front)
-            .add("RPOP", Effect::Writes, pop_back)
-            .add("LRANGE", Effect::Reads, list_range)
-            .add("LLEN", Effect::Reads, list_length)
+            .add("LPUSH", Effect::Writes, keyed(push_front))
+            .add("RPUSH", Effect::Writes, keyed(push_back))
+            .add("LPOP", Effect::Writes, keyed(pop_front))
+            .add("RPOP", Effect::Writes, keyed(pop_back))
+            .add("LRANGE", Effect::Reads, keyed(list_range))
+            .add("LLEN", Effect::Reads, keyed(list_length))
             .add("KEYS", Effect::Reads, list_keys)
             .add("SCAN", Effect::Reads, scan_keys)
             .add("KEYSRANGE", Effect::Reads, keys_range)
-            .add("VERSION", Effect::Reads, version_of)
-            .add("APPEND", Effect::Writes, append)
-            .add("STRLEN", Effect::Reads, string_length)
-            .add("GETSET", Effect::Writes, get_and_set)
+            .add("VERSION", Effect::Reads, keyed(version_of))
+            .add("APPEND", Effect::Writes, keyed(append))
+            .add("STRLEN", Effect::Reads, keyed(string_length))
+            .add("GETSET", Effect::Writes, keyed(get_and_set))
             .add("MEMORY", Effect::Reads, memory)
-            .add("IDLETIME", Effect::Reads, idle_time);
+            .add("IDLETIME", Effect::Reads, keyed(idle_time))
+            .add("EXPIRE", Effect::Writes, keyed(expire))
+            .add("TTL", Effect::Reads, keyed(time_to_live))
+            // COMPACT в журнал не пишется: удалённые сборкой ключи сборка
+            // пишет сама, как DEL, — по одному под замком своего шарда.
+            .add("COMPACT", Effect::Reads, compact)
+            .add("COMPACTION", Effect::Reads, compaction);
         return table;
     }();
     return registry;
 }
 
+// Однопоточный путь прошлых этапов — для тестов, которые работают с одним
+// хранилищем: на время команды оно становится единственным шардом и
+// возвращается на место, даже если команда бросила. Перемещение хранилища
+// не бросает, поэтому и возврат надёжен.
 Response execute(Store& store, std::string_view line) {
+    ShardedStore one(std::move(store));
+    struct GiveBack {
+        ShardedStore& from;
+        Store& to;
+        ~GiveBack() {
+            from.with_shard(0, [this](Store& shard) { to = std::move(shard); });
+        }
+    } const give_back{one, store};
+    return execute(one, line);
+}
+
+Response execute(ShardedStore& store, std::string_view line) {
     const Tokens tokens = tokenize(line);
-    return commands().bind(tokens, line)(store);
+    const auto bound = commands().bind(tokens, line);
+    Call call(store, line, bound.writes());
+    return bound(call);
 }
 
 }  // namespace kvs

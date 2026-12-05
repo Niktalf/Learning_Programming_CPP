@@ -594,6 +594,65 @@ public:
         std::ranges::for_each(queues_, [&fn](const auto& entry) { fn(entry.first, QueueView(entry.second)); });
     }
 
+    // --- Этап 11: MOVE и откат постановки в несколько шардов -------------
+    //
+    // Убрать ожидающую задачу — готовую или отложенную — без следа. Нужен
+    // откату пакетной постановки, затронувшей несколько шардов, и MOVE в
+    // очередь другого шарда, где задача уже поставлена копией. Не бросает:
+    // удаление узла по итератору и записи индекса по номеру.
+    bool discard(TaskId id) noexcept {
+        Location* const location = index_->find(id);
+        if (location == nullptr) {
+            return false;
+        }
+        if (const auto* const held = std::get_if<typename ParkedTasks::iterator>(&location->position)) {
+            parked_.erase(*held);
+        } else {
+            queues_.find(location->queue)->second.erase(std::get<typename Tasks::iterator>(location->position));
+        }
+        index_->erase(id);
+        return true;
+    }
+
+    // Перенести ожидающую задачу в другую очередь этого же хранилища: она
+    // встаёт в конец новой очереди, с прежним приоритетом. false — задачи
+    // нет; нет очереди — UnknownQueueError.
+    //
+    // Сильная гарантия без копии задачи: всё, что выделяет память (ключ
+    // выдачи — в нём строка), — до изменений; дальше extract и insert узла
+    // std::map памяти не выделяют. Отложенная задача остаётся в индексе по
+    // сроку со своим сроком — меняется только очередь, в которую она
+    // вернётся.
+    bool move_to(TaskId id, std::string_view queue) {
+        const auto [name, target] = existing_entry(queue);
+        Location* const location = index_->find(id);
+        if (location == nullptr) {
+            return false;
+        }
+        if (auto* const held = std::get_if<typename ParkedTasks::iterator>(&location->position)) {
+            (*held)->second.queue = name;
+            (*held)->second.task.set_sequence(++seq_);
+            location->queue = name;
+            return true;
+        }
+        const auto ready = std::get<typename Tasks::iterator>(location->position);
+        const std::uint64_t previous = ready->second.sequence();
+        ready->second.set_sequence(seq_ + 1);
+        TaskKey key;
+        try {
+            key = ready->second.key();
+        } catch (...) {
+            ready->second.set_sequence(previous);
+            throw;
+        }
+        auto node = queues_.find(location->queue)->second.extract(ready);
+        node.key() = std::move(key);
+        location->position = target.insert(std::move(node)).position;
+        location->queue = name;
+        ++seq_;
+        return true;
+    }
+
 private:
     // Последний ключ индекса по сроку с моментом не позже now.
     [[nodiscard]] static Deadline latest_at(Instant now) noexcept {

@@ -33,6 +33,9 @@ namespace {
     } catch (const InvalidTransitionError& e) {
         return "task " + std::to_string(e.id()) + " is " + std::string(name(e.from())) +
                ", cannot become " + std::string(name(e.to()));
+    } catch (const LeaseLostError& e) {
+        return "task " + std::to_string(e.id()) + " is no longer leased by " + e.worker() +
+               (e.holder().empty() ? std::string() : " (now held by " + e.holder() + ")");
     } catch (const WrongStateError& e) {
         return e.operation() + " needs another state, task " + std::to_string(e.id()) +
                " is " + std::string(name(e.actual()));

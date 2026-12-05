@@ -56,5 +56,5 @@ TEST(Clock, IdleSurvivesRename) {
     clock.advance(seconds(5));
     static_cast<void>(server.handle(alice, "/nick alicia"));
     clock.advance(seconds(3));
-    EXPECT_EQ(server.store().idle_time("alicia"), std::chrono::steady_clock::duration(seconds(3)));
+    EXPECT_EQ(server.chat().idle_time("alicia"), std::chrono::steady_clock::duration(seconds(3)));
 }

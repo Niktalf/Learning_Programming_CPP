@@ -228,9 +228,17 @@ TEST(Commands, DepartedUserDisappearsFromWho) {
     run(store, alice, "/join #general");
     run(store, bob, "/join #general");
 
-    store.release_user("bob");   // на этапе 15 — отключение клиента
+    // Этап 11: уход — как Server::disconnect: сессия держит shared_ptr на
+    // пользователя, и weak_ptr комнат сами не истекут. Поэтому сначала
+    // пометить отключённым и убрать из комнат, затем освободить ник.
+    bob.user->disconnect();
+    store.depart(bob.user);
+    store.release_user("bob");
     EXPECT_EQ(run(store, alice, "/who #general").text, std::string("alice"));
-    EXPECT_TRUE(fails_with<chat::NotMemberError>(store, bob, "/msg #general hi"));
+    // Этап 11: сессия ушедшего пользователя больше не находит его в
+    // реестре — это «unknown user», а не «не участник»: проверка сессии
+    // идёт раньше проверки комнаты (Context::user).
+    EXPECT_TRUE(fails_with<chat::UnknownUserError>(store, bob, "/msg #general hi"));
 }
 
 // --- Разбор: бывший test_parser ------------------------------------------

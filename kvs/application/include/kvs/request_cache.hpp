@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -35,7 +36,7 @@ public:
     Request(const Request&) = delete;
     Request& operator=(const Request&) = delete;
 
-    [[nodiscard]] const CommandRegistry<Store>::Bound& command() const noexcept { return command_; }
+    [[nodiscard]] const CommandRegistry<Call>::Bound& command() const noexcept { return command_; }
     [[nodiscard]] std::string_view text() const noexcept { return line_.view(); }
 
 private:
@@ -43,7 +44,7 @@ private:
     // следующее поле смотрит внутрь предыдущих.
     InputLine line_;
     Tokens tokens_;
-    CommandRegistry<Store>::Bound command_;
+    CommandRegistry<Call>::Bound command_;
 };
 
 // Кэш разобранных запросов на weak_ptr.
@@ -74,10 +75,22 @@ public:
     // остаются.
     std::size_t purge();
 
-    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
-    [[nodiscard]] std::size_t hits() const noexcept { return hits_; }
+    [[nodiscard]] std::size_t size() const {
+        const std::lock_guard lock(mutex_);
+        return entries_.size();
+    }
+    [[nodiscard]] std::size_t hits() const {
+        const std::lock_guard lock(mutex_);
+        return hits_;
+    }
 
 private:
+    std::size_t purge_locked();   // вызывается под mutex_
+
+    // Этап 11: кэш общий для всех потоков, которые зовут Server::handle, и
+    // таблица под своим мьютексом. Запрос, однажды построенный, неизменяем
+    // и делится между потоками через shared_ptr без замка.
+    mutable std::mutex mutex_;
     std::map<std::string, std::weak_ptr<const Request>, std::less<>> entries_;
     std::size_t purge_threshold_;
     std::size_t hits_ = 0;

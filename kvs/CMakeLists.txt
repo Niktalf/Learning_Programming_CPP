@@ -56,7 +56,10 @@ add_library(kvs_domain
     domain/src/bytes.cpp
     domain/src/owning_buffer.cpp)
 target_include_directories(kvs_domain PUBLIC domain/include)
-target_link_libraries(kvs_domain PRIVATE kvs_warnings)
+# Этап 11: шарды с мьютексами — в домене, и потоки нужны с него.
+# Threads::Threads — переносимый способ сказать «-pthread».
+find_package(Threads REQUIRED)
+target_link_libraries(kvs_domain PUBLIC Threads::Threads PRIVATE kvs_warnings)
 
 # Прикладной слой: команды, их разбор, сервер с границей ошибок, порты
 # журнала. Знает домен, не знает ни файлов, ни брокера.
@@ -81,6 +84,7 @@ add_library(kvs_infrastructure
     infrastructure/src/file.cpp
     infrastructure/src/engines.cpp
     infrastructure/src/event_wire.cpp
+    infrastructure/src/async_log.cpp
     infrastructure/src/compose.cpp)
 target_include_directories(kvs_infrastructure PUBLIC infrastructure/include)
 target_link_libraries(kvs_infrastructure PUBLIC kvs_application PRIVATE kvs_warnings)
@@ -142,7 +146,9 @@ add_executable(kvs_tests
     tests/test_scan.cpp
     tests/test_clock.cpp
     tests/test_events.cpp
-    tests/test_event_wire.cpp)
+    tests/test_event_wire.cpp
+    tests/test_expiry.cpp
+    tests/test_sharding.cpp)
 target_include_directories(kvs_tests PRIVATE tools tests)
 target_link_libraries(kvs_tests PRIVATE kvs_core kvs_warnings GTest::gtest_main)
 
@@ -189,6 +195,11 @@ foreach(bench kvs_bench_lists kvs_bench_tables kvs_bench_engines kvs_bench_open 
     target_link_libraries(${bench} PRIVATE kvs_warnings)
 endforeach()
 
+# Этап 11: масштабирование по потокам — global, shards и shared_mutex
+# (docs/benchmarks.md). Нужно ядро целиком: значение и движки.
+add_executable(kvs_bench_shards bench/bench_shards.cpp)
+target_link_libraries(kvs_bench_shards PRIVATE kvs_core kvs_warnings)
+
 # Домашнее задание этапа 7: обход с удалением внутри цикла.
 # kvs_invalidation_demo — намеренно неопределённое поведение, в обычную
 # сборку не входит; запускать под санитайзером адресов (случай map).
@@ -205,6 +216,21 @@ add_test(NAME kvs_invalidation_detected
          COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:kvs_invalidation_debug> -DARGS=deque
                  "-DEXPECT=singular iterator"
                  -P ${CMAKE_SOURCE_DIR}/cmake/expect_runtime_failure.cmake)
+
+# --- Этап 11: многопоточность -------------------------------------------------
+#
+# Отдельная программа: эти тесты запускают потоки, а дедлок — дочерние
+# процессы (tests/concurrency/child_process.hpp), и прогонять их на каждом
+# движке, как модульные, незачем — синхронизация от движка не зависит.
+# Пресет tsan собирает их с санитайзером потоков.
+add_executable(kvs_concurrency_tests
+    tests/concurrency/test_deadlock.cpp
+    tests/concurrency/test_load.cpp
+    tests/concurrency/test_pool.cpp
+    tests/concurrency/test_sweeper.cpp
+    tests/concurrency/test_async_log.cpp)
+target_include_directories(kvs_concurrency_tests PRIVATE tests tests/concurrency)
+target_link_libraries(kvs_concurrency_tests PRIVATE kvs_core kvs_warnings GTest::gtest_main)
 
 # --- Этап 10: проверки слоёв ------------------------------------------------
 #
@@ -226,7 +252,13 @@ add_test(NAME kvs_core_knows_no_broker
 # (kvs_tests) брокера не требуют вовсе и проходят при остановленном стенде.
 if(KVS_KAFKA)
     find_path(KVS_RDKAFKA_MOCK_DIR librdkafka/rdkafka_mock.h HINTS ${RDKAFKA_INCLUDE_DIRS})
-    if(KVS_RDKAFKA_MOCK_DIR)
+    # Этап 11: под санитайзером потоков сквозной тест не собирается.
+    # librdkafka собрана без TSan, её фоновые потоки санитайзер не видит, и
+    # макет кластера падает внутри библиотеки — не в нашем коде. Гонки
+    # нашего кода санитайзер проверяет на остальных тестах.
+    if(KVS_RDKAFKA_MOCK_DIR AND CMAKE_CXX_FLAGS MATCHES "sanitize=thread")
+        message(STATUS "ThreadSanitizer: kvs_kafka_tests is not built (librdkafka is not instrumented)")
+    elseif(KVS_RDKAFKA_MOCK_DIR)
         add_executable(kvs_kafka_tests tests/test_kafka.cpp)
         target_include_directories(kvs_kafka_tests PRIVATE tests ${KVS_RDKAFKA_MOCK_DIR})
         target_link_libraries(kvs_kafka_tests PRIVATE kvs_core lab::kafka PkgConfig::RDKAFKA kvs_warnings
@@ -240,6 +272,7 @@ include(GoogleTest)
 gtest_discover_tests(kvs_tests)
 gtest_discover_tests(kvs_alloc_tests)
 gtest_discover_tests(kvs_integration_tests PROPERTIES LABELS integration)
+gtest_discover_tests(kvs_concurrency_tests PROPERTIES LABELS concurrency TIMEOUT 300)
 if(TARGET kvs_kafka_tests)
     gtest_discover_tests(kvs_kafka_tests PROPERTIES LABELS "integration\\;kafka" TIMEOUT 120
                          DISCOVERY_TIMEOUT 30)

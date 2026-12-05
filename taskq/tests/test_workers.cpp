@@ -3,6 +3,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include <exception>
 #include <string>
 #include <vector>
@@ -22,11 +24,12 @@ std::string reply(Service& service, const std::string& line) {
 }
 
 // Сервис с очередью build, двумя задачами и воркером w1.
-Service prepared() {
-    Service service;
+// Этап 11: сервис не перемещается — фабрика отдаёт его по unique_ptr.
+std::unique_ptr<Service> prepared() {
+    auto service = std::make_unique<Service>();
     for (const char* const line :
          {"CREATE build", "SUBMIT build first", "SUBMIT build second", "WORKER w1"}) {
-        static_cast<void>(handle(service, line));
+        static_cast<void>(handle(*service, line));
     }
     return service;
 }
@@ -34,13 +37,15 @@ Service prepared() {
 }  // namespace
 
 TEST(Workers, LeaseRemembersItsHolder) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     EXPECT_EQ(reply(service, "POLL build w1"), std::string("id=1 first"));
     EXPECT_EQ(reply(service, "STATUS 1"), std::string("leased by w1"));
 }
 
 TEST(Workers, VanishedWorkerLeavesTaskAbandoned) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     static_cast<void>(handle(service, "POLL build w1"));
 
     // Реестр отпустил воркера — аренда его не удержала: weak_ptr истёк,
@@ -50,7 +55,8 @@ TEST(Workers, VanishedWorkerLeavesTaskAbandoned) {
 }
 
 TEST(Workers, ReapReturnsOnlyAbandonedTasks) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     static_cast<void>(handle(service, "WORKER w2"));
     static_cast<void>(handle(service, "POLL build w1"));
     static_cast<void>(handle(service, "POLL build w2"));
@@ -63,14 +69,16 @@ TEST(Workers, ReapReturnsOnlyAbandonedTasks) {
 }
 
 TEST(Workers, AnonymousLeaseIsNeverAbandoned) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     static_cast<void>(handle(service, "POLL build"));
     EXPECT_EQ(reply(service, "STATUS 1"), std::string("leased"));
     EXPECT_EQ(reply(service, "REAP"), std::string("OK returned=0"));
 }
 
 TEST(Workers, UnknownWorkerIsAnError) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     EXPECT_EQ(reply(service, "POLL build ghost"),
               std::string("ERR no such worker: ghost (use WORKER) (while executing POLL build)"));
     // Отказ ничего не выдал: задача по-прежнему ждёт.
@@ -79,7 +87,8 @@ TEST(Workers, UnknownWorkerIsAnError) {
 }
 
 TEST(Workers, ReturningWorkerIsANewObject) {
-    Service service = prepared();
+    const std::unique_ptr<Service> owned = prepared();
+    Service& service = *owned;
     static_cast<void>(handle(service, "POLL build w1"));
     static_cast<void>(handle(service, "GONE w1"));
     static_cast<void>(handle(service, "WORKER w1"));

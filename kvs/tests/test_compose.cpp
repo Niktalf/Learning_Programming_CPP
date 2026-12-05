@@ -28,16 +28,16 @@ TEST(Compose, JournalFileRestoresStateAfterRestart) {
     const kvs::testing::TempDir dir;
     const auto path = dir.file("journal.log");
     {
-        kvs::Server server = kvs::make_server(with_log(path));
-        static_cast<void>(server.handle("SET a 1"));
-        static_cast<void>(server.handle("RPUSH list x"));
-        static_cast<void>(server.handle("INCR counter 5"));
-        static_cast<void>(server.handle("GET a"));   // чтение — не пишется
+        const std::unique_ptr<kvs::Server> server = kvs::make_server(with_log(path));
+        static_cast<void>(server->handle("SET a 1"));
+        static_cast<void>(server->handle("RPUSH list x"));
+        static_cast<void>(server->handle("INCR counter 5"));
+        static_cast<void>(server->handle("GET a"));   // чтение — не пишется
     }
     EXPECT_EQ(kvs::read_lines(path), (std::vector<std::string>{"SET a 1", "RPUSH list x", "INCR counter 5"}));
-    kvs::Server restarted = kvs::make_server(with_log(path));
-    EXPECT_EQ(restarted.handle("LLEN list").text, std::string("1"));
-    EXPECT_EQ(restarted.handle("GET counter").text, std::string("5"));
+    const std::unique_ptr<kvs::Server> restarted = kvs::make_server(with_log(path));
+    EXPECT_EQ(restarted->handle("LLEN list").text, std::string("1"));
+    EXPECT_EQ(restarted->handle("GET counter").text, std::string("5"));
 }
 
 TEST(Compose, CorruptJournalFileNamesPathAndLine) {
@@ -69,7 +69,7 @@ TEST(Compose, EngineAndLimitFromConfig) {
     kvs::Config config;
     config.engine = kvs::EngineKind::Open;
     config.memory_limit = 8;
-    kvs::Server server = kvs::make_server(config);
-    EXPECT_EQ(server.store().engine_name(), "open");
-    EXPECT_FALSE(server.handle("SET key 123456789").ok);
+    const std::unique_ptr<kvs::Server> server = kvs::make_server(config);
+    EXPECT_EQ(server->store().engine_name(), "open");
+    EXPECT_FALSE(server->handle("SET key 123456789").ok);
 }

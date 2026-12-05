@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "purge_wait.hpp"
 #include "taskq/errors.hpp"
 #include "taskq/service.hpp"
 #include "manual_clock.hpp"
@@ -46,16 +47,18 @@ bool fails_with(Service& service, const std::string& text) {
 }
 
 // Сервис с очередью build — почти каждому тесту нужна ровно такая.
-Service with_build_queue() {
-    Service service;
-    static_cast<void>(run(service, "CREATE build"));
+// Этап 11: сервис не перемещается — фабрика отдаёт его по unique_ptr.
+std::unique_ptr<Service> with_build_queue() {
+    auto service = std::make_unique<Service>();
+    static_cast<void>(run(*service, "CREATE build"));
     return service;
 }
 
 }  // namespace
 
 TEST(Commands, SubmitAssignsIncreasingIds) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     EXPECT_EQ(run(service, "SUBMIT build make all").text, std::string("OK id=1"));
     EXPECT_EQ(run(service, "SUBMIT build make test").text, std::string("OK id=2"));
 }
@@ -69,7 +72,8 @@ TEST(Commands, SubmitToUnknownQueueIsAnError) {
 }
 
 TEST(Commands, PollLeasesInFifoOrderAndAckFinishes) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build first"));
     static_cast<void>(run(service, "SUBMIT build second"));
 
@@ -82,14 +86,16 @@ TEST(Commands, PollLeasesInFifoOrderAndAckFinishes) {
 }
 
 TEST(Commands, EmptyQueueAndMissingQueueAreDifferent) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     // Изъян этапа 2 закрыт: пустая очередь — ответ, отсутствующая — ошибка.
     EXPECT_EQ(run(service, "POLL build").text, std::string("(empty)"));
     EXPECT_TRUE(fails_with<taskq::UnknownQueueError>(service, "POLL absent"));
 }
 
 TEST(Commands, FailMarksTaskFailed) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build x"));
     static_cast<void>(run(service, "POLL build"));
     EXPECT_TRUE(run(service, "FAIL 1").ok);
@@ -97,7 +103,8 @@ TEST(Commands, FailMarksTaskFailed) {
 }
 
 TEST(Commands, TransitionsFollowTheAutomaton) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build x"));
 
     // Ожидающую задачу нельзя ни подтвердить, ни провалить, ни вернуть.
@@ -113,7 +120,8 @@ TEST(Commands, TransitionsFollowTheAutomaton) {
 }
 
 TEST(Commands, InvalidTransitionCarriesStates) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build x"));
     try {
         static_cast<void>(run(service, "ACK 1"));
@@ -131,13 +139,15 @@ TEST(Commands, InvalidTransitionCarriesStates) {
 
 TEST(Commands, UnknownTaskIsNotAnInvalidTransition) {
     // 404 и 409 на этапе 16 — разные ответы, и клиент обязан их различать.
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     EXPECT_TRUE(fails_with<taskq::UnknownTaskError>(service, "ACK 42"));
     EXPECT_TRUE(fails_with<taskq::UnknownTaskError>(service, "STATUS 42"));
 }
 
 TEST(Commands, ReleaseReturnsLeaseToTheEndOfItsQueue) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build first"));
     static_cast<void>(run(service, "SUBMIT build second"));
     static_cast<void>(run(service, "POLL build"));
@@ -150,7 +160,8 @@ TEST(Commands, ReleaseReturnsLeaseToTheEndOfItsQueue) {
 }
 
 TEST(Commands, TypeAndBumpDependOnState) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build num:40"));
     static_cast<void>(run(service, "SUBMIT build make"));
 
@@ -167,7 +178,8 @@ TEST(Commands, TypeAndBumpDependOnState) {
 }
 
 TEST(Commands, BumpOverflowIsAnErrorNotUndefinedBehaviour) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "SUBMIT build num:9223372036854775806"));
     EXPECT_EQ(run(service, "BUMP 1").text, std::string("9223372036854775807"));
     EXPECT_TRUE(fails_with<taskq::OverflowError>(service, "BUMP 1"));
@@ -175,13 +187,15 @@ TEST(Commands, BumpOverflowIsAnErrorNotUndefinedBehaviour) {
 }
 
 TEST(Commands, MalformedPayloadIsParseError) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     EXPECT_TRUE(fails_with<taskq::ParseError>(service, "SUBMIT build num:12abc"));
     EXPECT_TRUE(fails_with<taskq::ParseError>(service, "SUBMIT build bin:abc"));
 }
 
 TEST(Commands, BatchSubmitsAllWithConsecutiveIds) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     static_cast<void>(run(service, "CREATE deploy"));
 
     EXPECT_EQ(run(service, R"(SUBMITBATCH build "make all" deploy ship build test)").text,
@@ -191,7 +205,8 @@ TEST(Commands, BatchSubmitsAllWithConsecutiveIds) {
 }
 
 TEST(Commands, BatchWithUnknownQueueSubmitsNothing) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     EXPECT_TRUE(fails_with<taskq::UnknownQueueError>(service, "SUBMITBATCH build a absent b build c"));
     EXPECT_EQ(run(service, "POLL build").text, std::string("(empty)"));
     EXPECT_TRUE(fails_with<taskq::UnknownTaskError>(service, "STATUS 1"));
@@ -252,7 +267,8 @@ TEST(Commands, SubmitWithQuotedQueueAndPriority) {
 }
 
 TEST(Commands, SubmitPriorityIsOptionalAndBodyIsVerbatim) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     run(service, "submit build make   -j8 all");   // регистр не важен
     run(service, R"(SUBMIT build echo "hi)");      // кавычки в теле — просто символы
     EXPECT_EQ(run(service, "LIST build").text,
@@ -267,7 +283,7 @@ TEST(Commands, PriorityOutOfRangeOrGarbageIsRejected) {
 
 TEST(Commands, RejectsMalformedInput) {
     for (const char* const text :
-         {"", "   ", "SUBMIT", "SUBMIT build", "POLL", "ACK", "ACK abc", "ACK 1 2", "ACK -1",
+         {"", "   ", "SUBMIT", "SUBMIT build", "POLL", "ACK", "ACK abc", "ACK 1 w1 2", "ACK -1",
           "BUMP 1 x", R"(SUBMIT "build 5 make)", "UNKNOWN 1", "hello", "CREATE", "SUBMITBATCH",
           "SUBMITBATCH build", "SUBMITBATCH build prio=3", "REAP now", "DELAY 1", "DELAY 1 soon",
           "PURGE", "PEEK a b"}) {
@@ -278,7 +294,7 @@ TEST(Commands, RejectsMalformedInput) {
 TEST(Commands, ErrorCarriesReason) {
     EXPECT_EQ(reason_for("FROB 1"), std::string("unknown command: FROB"));
     EXPECT_EQ(reason_for("ACK abc"), std::string("task id must be a positive number: abc"));
-    EXPECT_EQ(reason_for("ACK 1 2"), std::string("unexpected argument: 2"));
+    EXPECT_EQ(reason_for("ACK 1 w1 2"), std::string("unexpected argument: 2"));
     EXPECT_EQ(reason_for(R"(SUBMIT "   " x)"), std::string("queue name is empty"));
     EXPECT_EQ(reason_for(R"(CREATE " build")"), std::string("queue name starts or ends with a space"));
 }
@@ -295,7 +311,7 @@ TEST(Commands, TaskIdFormatIsChecked) {
 TEST(Commands, UsageComesFromTheSignature) {
     // Сообщение «not a number: sleeping» само по себе не говорит, где
     // ошибка; подсказка из сигнатуры говорит.
-    EXPECT_EQ(usage_for("ACK sleeping"), std::string("usage: ACK <id>"));
+    EXPECT_EQ(usage_for("ACK sleeping"), std::string("usage: ACK <id> [worker]"));
     EXPECT_EQ(usage_for("SUBMIT build"), std::string("usage: SUBMIT <queue> [prio=0..9] <body...>"));
     EXPECT_EQ(usage_for("BUMP 1 x"), std::string("usage: BUMP <id> [number]"));
     EXPECT_EQ(usage_for("POLL"), std::string("usage: POLL <queue> [worker]"));
@@ -320,7 +336,8 @@ TEST(Commands, BatchOfItemsWithOptionalPriority) {
 }
 
 TEST(Commands, NamedArgumentsInAnyOrder) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     run(service, "SUBMIT build a");
     run(service, "SUBMIT build prio=5 b");
     run(service, "SUBMIT build prio=5 num:1");
@@ -344,7 +361,8 @@ TEST(Commands, ReadOnlyCommandsAreConstMethods) {
 // --- Домашнее задание этапа 6 -------------------------------------------
 
 TEST(Commands, PeekShowsWhatPollWouldLease) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     EXPECT_EQ(run(service, "PEEK build").text, std::string("(empty)"));
     run(service, "SUBMIT build low");
     run(service, "SUBMIT build prio=9 high");
@@ -396,13 +414,14 @@ TEST(Commands, DelayUnitsAndRules) {
 }
 
 TEST(Commands, PurgeCancelsPendingTasksOnly) {
-    Service service = with_build_queue();
+    const std::unique_ptr<Service> owned = with_build_queue();
+    Service& service = *owned;
     run(service, "SUBMIT build a");
     run(service, "SUBMIT build b");
     run(service, "SUBMIT build c");
     run(service, "POLL build");   // задача 1 у воркера
 
-    EXPECT_EQ(run(service, "PURGE build").text, std::string("OK purged=2"));
+    EXPECT_EQ(taskq::testing::purge_and_wait(service, "build"), std::string("OK purged=2"));
     EXPECT_EQ(run(service, "STATUS 1").text, std::string("leased"));
     EXPECT_EQ(run(service, "STATUS 2").text, std::string("cancelled"));
     EXPECT_EQ(run(service, "STATUS 3").text, std::string("cancelled"));
@@ -411,6 +430,6 @@ TEST(Commands, PurgeCancelsPendingTasksOnly) {
     // по-прежнему: PURGE очистил очередь, но не закрыл её.
     run(service, "RELEASE 1");
     EXPECT_EQ(run(service, "PEEK build").text, std::string("id=1 prio=0 a"));
-    EXPECT_EQ(run(service, "PURGE build").text, std::string("OK purged=1"));
+    EXPECT_EQ(taskq::testing::purge_and_wait(service, "build"), std::string("OK purged=1"));
     EXPECT_TRUE(fails_with<taskq::UnknownQueueError>(service, "PURGE absent"));
 }
