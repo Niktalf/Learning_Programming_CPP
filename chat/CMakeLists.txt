@@ -113,8 +113,14 @@ if(CHAT_KAFKA)
     target_link_libraries(chat_tail PRIVATE chat_infrastructure lab::kafka chat_warnings)
 endif()
 
+# Этап 13: кодек работает только с буфером и стандартной библиотекой.
+add_library(chat_protocol protocol/src/protocol.cpp)
+target_include_directories(chat_protocol PUBLIC protocol/include)
+target_link_libraries(chat_protocol PRIVATE chat_warnings)
+
 enable_testing()
 add_executable(chat_tests
+    tests/test_protocol.cpp
     tests/test_message.cpp
     tests/test_owning_buffer.cpp
     tests/test_chat_store.cpp
@@ -148,7 +154,7 @@ add_executable(chat_tests
     tests/test_events.cpp
     tests/test_event_wire.cpp)
 target_include_directories(chat_tests PRIVATE tests tools)
-target_link_libraries(chat_tests PRIVATE chat_core chat_warnings GTest::gtest_main)
+target_link_libraries(chat_tests PRIVATE chat_protocol chat_core chat_warnings GTest::gtest_main)
 
 # Этап 9: тесты, которым нужна файловая система, — отдельно. Модульные
 # тесты (chat_tests) не пишут файлов и не смотрят на настоящие часы: журнал
