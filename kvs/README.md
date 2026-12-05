@@ -564,3 +564,30 @@ ctest --test-dir build-tsan -L concurrency     # нагрузка 8 × 100000, �
 Многопоточные тесты — отдельной программой `kvs_concurrency_tests` (метка
 `concurrency`): синхронизация не зависит от движка, и прогонять их на каждом
 незачем.
+
+## Этап 12: атомики и модель памяти
+
+- **STATS** — счётчики `ops`, `hits`, `misses`, `expired` на `std::atomic` с
+  `memory_order_relaxed`: почему этого достаточно и что теряется — в
+  `application/include/kvs/runtime.hpp`.
+- **CONFIG GET / CONFIG SET name value** — `max-value`, `keys-limit`,
+  `sweep-ms`. Конфигурация неизменяема и публикуется через атомарный
+  указатель с release/acquire (`published.hpp`). Тест с relaxed показывает,
+  чего это стоит на x86 и почему ноль недостроенных объектов здесь ничего не
+  доказывает.
+- **Пул потоков на стеке Трайбера** без блокировок (`lockfree.hpp`): номер
+  ячейки арены и счётчик версий в одном 64-битном слове.
+- **ABA** — тест `Aba.*`: стек без версии отдаёт ячейку, которой в нём нет;
+  с версией — нет.
+- **Замеры** (`kvs_bench_lockfree`, docs/benchmarks.md): очередь без
+  блокировок против мьютекса, пул этапа 11 против пула этапа 12, спин против
+  мьютекса на короткой и длинной секции.
+- **SpinLock** на `std::atomic_flag` (test-and-test-and-set).
+- **Домашнее задание** — `docs/memory-model.md`: каждая атомарная операция,
+  её порядок и что сломается, если его ослабить.
+- **Звёздочка** — очередь Майкла–Скотта с взаимопомощью (`ms_queue.hpp`).
+
+```bash
+ctest --test-dir build-tsan -L concurrency
+./build-release/kvs_bench_lockfree
+```

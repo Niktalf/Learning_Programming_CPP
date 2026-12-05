@@ -40,6 +40,9 @@ void print_help() {
   /whois <nick>                     how long a user has been idle
   /archive <#room>                  write the room history to a file, in the background
   /archived <#room>                 state of the last /archive of the room
+  /inbox                            messages delivered to you since the last /inbox
+  /stats                            delivered messages, connections, rooms, timed-out sessions
+  /config [set <name> <value>]      max-message, idle-timeout or max-rooms
   DEMO                              capture by reference vs by value
   HELP / QUIT
 )");
@@ -193,7 +196,7 @@ int main(int argc, char* argv[]) {
     // Реестр пуст, ник не может быть занят.
     chat::Session session = server->login(arguments->nick);
 
-    std::println("CHAT, stage 11, engine {}, {} shards, {} threads, you are {}", server->chat().engine_name(),
+    std::println("CHAT, stage 12, engine {}, {} shards, {} threads, you are {}", server->chat().engine_name(),
                  server->chat().shard_count(), arguments->threads, session.nick);
     if (arguments->events) {
         std::println("events: {} on {}", arguments->events->topic, arguments->events->brokers);

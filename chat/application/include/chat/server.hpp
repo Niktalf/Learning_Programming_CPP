@@ -13,10 +13,13 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <semaphore>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "chat/ms_queue.hpp"
+#include "chat/runtime.hpp"
 #include "chat/archive.hpp"
 #include "chat/chat_store.hpp"
 #include "chat/sharded_chat.hpp"
@@ -101,8 +104,21 @@ public:
     // Повторный вызов перезапускает сборщик.
     void start_sweeper(std::chrono::milliseconds period, std::chrono::steady_clock::duration timeout);
 
-    // Сколько всего отключено по таймауту — для этапа 12 (STATS).
-    [[nodiscard]] std::size_t timed_out() const noexcept { return timed_out_.load(); }
+    // Сколько всего отключено по таймауту. Этап 12: это счётчик STATS.
+    [[nodiscard]] std::size_t timed_out() const noexcept {
+        return static_cast<std::size_t>(runtime_.metrics.timed_out.load(std::memory_order_relaxed));
+    }
+
+    // --- Этап 12: метрики, конфигурация, очередь исходящих ----------------
+
+    [[nodiscard]] Runtime& runtime() noexcept { return runtime_; }
+
+    // Дождаться, пока поток доставки разложит по входящим всё, что поставлено
+    // в очередь исходящих до вызова. Для тестов и завершения.
+    void wait_delivered() const noexcept;
+
+    // Сколько строк не доставлено: очередь исходящих была полна.
+    [[nodiscard]] std::size_t dropped_deliveries() const noexcept { return dropped_.load(); }
 
     // --- Этап 11: асинхронная выгрузка истории (/archive) -----------------
 
@@ -119,7 +135,8 @@ private:
     std::unique_ptr<IEventPublisher> events_;   // этап 10: пусто — события не публикуются
     std::unique_ptr<IArchiveSink> archive_;     // этап 11: пусто — /archive недоступна
     std::atomic<std::size_t> lost_events_{0};
-    std::atomic<std::size_t> timed_out_{0};
+
+    Runtime runtime_;   // этап 12: метрики и конфигурация
 
     // Журнал и издатель — по одному, команды — из многих потоков. Каждый
     // мьютекс берётся только под замком шарда и только на запись в очередь
@@ -137,11 +154,29 @@ private:
     std::map<std::string, std::string, std::less<>> archived_;   // комната → итог для /archived
     std::map<std::string, std::jthread, std::less<>> archivers_;
 
+    // Этап 12: очередь исходящих — много производителей (потоки команд,
+    // рассылающие /msg), один потребитель (поток доставки). Строка — кому и
+    // что. Получатель — weak_ptr: ушедший пользователь сообщение просто не
+    // получит, очередь его не держит.
+    struct Delivery {
+        std::weak_ptr<User> to;
+        std::string line;
+    };
+    static constexpr std::size_t outbox_capacity = 65536;
+    MSQueue<Delivery> outbox_{outbox_capacity};
+    std::counting_semaphore<> outbox_ready_{0};
+    std::atomic<std::uint64_t> queued_{0};
+    std::atomic<std::uint64_t> handed_{0};
+    std::atomic<std::size_t> dropped_{0};
+    std::jthread delivery_;
+
     // Поток сборщика — последним полем: разрушается первым.
     std::jthread sweeper_;
 
     void publish(std::span<ChatStore* const> shards) override;
     void journal(std::string_view record) override;
+    void deliver(const std::vector<std::shared_ptr<User>>& recipients, const std::string& line) override;
+    void start_delivery();
     bool start_archive(std::string_view room) override;
     [[nodiscard]] std::string archive_status(std::string_view room) override;
 

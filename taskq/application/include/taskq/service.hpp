@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <set>
 #include <shared_mutex>
 #include <stop_token>
@@ -23,8 +24,11 @@
 #include "taskq/events.hpp"
 #include "taskq/journal.hpp"
 #include "taskq/lifecycle.hpp"
+#include "taskq/ms_queue.hpp"
+#include "taskq/published.hpp"
 #include "taskq/registry.hpp"
 #include "taskq/retry_policy.hpp"
+#include "taskq/runtime.hpp"
 #include "taskq/sharded.hpp"
 #include "taskq/state.hpp"
 #include "taskq/task_directory.hpp"
@@ -113,8 +117,40 @@ public:
     // (ACK, FAIL) или возвращена (RELEASE) за это время; иначе сборщик вернёт
     // её в очередь. Поиск истёкших аренд — по индексу по сроку, без перебора.
     // Задаётся до того, как сервисом начали пользоваться потоки.
+    //
+    // Этап 12: срок — поле конфигурации (CONFIG SET lease-timeout); этот метод
+    // публикует её новую версию и безопасен из любого потока.
     static constexpr std::chrono::seconds default_lease_timeout{300};
-    void set_lease_timeout(std::chrono::seconds timeout) noexcept { lease_timeout_ = timeout; }
+    void set_lease_timeout(std::chrono::seconds timeout) {
+        config_.update([timeout](RuntimeConfig& next) {
+            next.lease_timeout = timeout;
+            return true;
+        });
+    }
+
+    // --- Этап 12: поток издателя и очередь уведомлений --------------------
+    //
+    // После start_notifier события не публикуются под замком шарда, а
+    // кладутся в очередь Майкла–Скотта без блокировок (ms_queue.hpp). Много
+    // производителей — потоки команд, сборщик, PURGE; один потребитель — поток
+    // издателя, который и вызывает IEventPublisher. Порядок событий одной
+    // задачи сохраняется: событие ставится в очередь под замком шарда задачи,
+    // очередь — FIFO, потребитель один.
+    //
+    // Что это даёт: издатель больше не вызывается под замком шарда, и
+    // медленный адаптер брокера не останавливает команды (этап 11,
+    // docs/concurrency.md, «Издатель один на все шарды»). Без start_notifier —
+    // как на этапе 11, публикация под замком: так работают тесты прошлых
+    // этапов, которые смотрят события сразу после команды.
+    //
+    // Вызывается до того, как сервисом начали пользоваться потоки.
+    void start_notifier();
+
+    // Дождаться, пока поток издателя отдаст издателю всё, что поставлено в
+    // очередь до вызова. Для тестов и завершения.
+    void wait_published() const noexcept;
+
+    [[nodiscard]] const Metrics& metrics() const noexcept { return metrics_; }
 
     // --- Этап 11: фоновый сборщик аренд ------------------------------------
     //
@@ -205,6 +241,11 @@ private:
     // Этап 9: когда задача поставлена — по системным часам (IClock::wall()).
     Response info(TaskId id) const;
 
+    // Этап 12: метрики и конфигурация.
+    Response stats() const;
+    Response config(std::string_view action, std::optional<std::string_view> name,
+                    std::optional<std::string_view> value);
+
     // Этап 11: PURGE — в фоне; PURGED — его итог. MOVE — перенос ожидающей
     // задачи в другую очередь, возможно другого шарда.
     Response purge(QueueName queue);
@@ -255,13 +296,28 @@ private:
     // раньше, чем первый — TaskLeased. Публикация под замком не ходит в сеть:
     // адаптер брокера кладёт событие в очередь своего клиента, а в сеть
     // ходит поток клиента (docs/concurrency.md).
+    //
+    // Этап 12: если запущен поток издателя — только в очередь уведомлений
+    // (start_notifier). Очередь полна — событие потеряно, как и при отказе
+    // издателя: команда не ждёт брокера.
     template <class Make>
     void raise(Make make) noexcept {
         if (!events_) {
             return;
         }
         try {
-            const DomainEvent event = make();
+            DomainEvent event = make();
+            if (notifying_) {
+                if (!notices_.push(event)) {
+                    ++lost_events_;
+                    return;
+                }
+                // relaxed: pushed_ только считает; событие публикует сама
+                // очередь (release в её push), а поток издателя будит семафор.
+                pushed_.fetch_add(1, std::memory_order_relaxed);
+                ready_.release();
+                return;
+            }
             const std::lock_guard lock(events_mutex_);
             events_->publish(event);
         } catch (...) {
@@ -269,13 +325,18 @@ private:
         }
     }
 
-    // Номера задач подряд: первый из count. Под своим мьютексом, отдельно от
-    // шардов. Этап 12: счётчик станет атомарным.
-    [[nodiscard]] TaskId reserve_ids(std::size_t count);
+    // Номера задач подряд: первый из count. Этап 12: атомарный счётчик
+    // (разбор порядка памяти — в service.cpp).
+    [[nodiscard]] TaskId reserve_ids(std::size_t count) noexcept;
 
     Shards shards_;
     TaskDirectory directory_;   // номер задачи -> шард, по полосам
-    std::chrono::seconds lease_timeout_ = default_lease_timeout;
+
+    // Этап 12: срок аренды, предел тела и политика повторов — одна
+    // неизменяемая версия на всех (CONFIG SET публикует новую). Команда
+    // читает версию один раз и пользуется ею до конца.
+    Published<RuntimeConfig> config_;
+    Metrics metrics_;
 
     // Реестр воркеров владеет ими; аренды только наблюдают. Читают его
     // каждый POLL с именем, меняют WORKER и GONE — поэтому shared_mutex.
@@ -288,10 +349,18 @@ private:
     std::mutex events_mutex_;
     std::atomic<std::size_t> lost_events_{0};
     const IClock* clock_;   // этап 9: часы — не во владении
-    RetryPolicy retry_;     // этап 9: что делать после FAIL
 
-    std::mutex ids_mutex_;
-    TaskId next_id_ = 1;
+    std::atomic<TaskId> next_id_{1};
+
+    // Этап 12: очередь уведомлений и её поток. Поток объявлен раньше сборщика
+    // и PURGE — значит, разрушается позже: они ещё могут поставить событие.
+    static constexpr std::size_t notice_capacity = 65536;
+    bool notifying_ = false;   // меняется только в start_notifier, до потоков
+    MSQueue<DomainEvent> notices_{notice_capacity};
+    std::counting_semaphore<> ready_{0};
+    std::atomic<std::uint64_t> pushed_{0};
+    std::atomic<std::uint64_t> delivered_{0};
+    std::jthread notifier_;
 
     // Сборщик аренд.
     std::atomic<bool> reaping_{false};

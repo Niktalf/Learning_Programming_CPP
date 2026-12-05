@@ -45,6 +45,8 @@ std::unique_ptr<Service> make_service(const Config& config, const IClock& clock)
     auto service = std::make_unique<Service>(std::move(shards), clock, std::move(log), config.retry,
                                              make_publisher(config), config.stripes);
     service->set_lease_timeout(config.lease_timeout);
+    // Этап 12: события — через очередь без блокировок и поток издателя.
+    service->start_notifier();
     if (config.reap_period) {
         service->start_reaper(*config.reap_period);
     }

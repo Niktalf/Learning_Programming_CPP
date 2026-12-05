@@ -39,6 +39,7 @@ public:
     }
 
     [[nodiscard]] std::uint32_t attempts() const noexcept { return attempts_; }
+    [[nodiscard]] std::chrono::seconds backoff() const noexcept { return backoff_; }   // этап 12: CONFIG SET attempts
 
 private:
     std::uint32_t attempts_ = 1;
