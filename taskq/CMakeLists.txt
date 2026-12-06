@@ -118,6 +118,20 @@ target_include_directories(taskq_protocol PUBLIC protocol/include)
 target_link_libraries(taskq_protocol PRIVATE taskq_warnings)
 
 enable_testing()
+
+# Этап 14. Две реализации транспорта, одна программа и прежний кодек.
+find_package(Boost REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+foreach(client IN ITEMS taskq_client taskq_client_posix)
+    add_executable(${client} client/main.cpp client/connection.cpp)
+    target_link_libraries(${client} PRIVATE taskq_protocol taskq_warnings Threads::Threads)
+    add_test(NAME ${client}_network
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py $<TARGET_FILE:${client}>)
+    set_tests_properties(${client}_network PROPERTIES LABELS network TIMEOUT 40)
+endforeach()
+target_link_libraries(taskq_client PRIVATE Boost::headers)
+target_compile_definitions(taskq_client_posix PRIVATE CLIENT_POSIX)
+
 add_executable(taskq_tests
     tests/test_protocol.cpp
     tests/test_task.cpp

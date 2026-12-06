@@ -119,6 +119,20 @@ target_include_directories(chat_protocol PUBLIC protocol/include)
 target_link_libraries(chat_protocol PRIVATE chat_warnings)
 
 enable_testing()
+
+# Этап 14. Две реализации транспорта, одна программа и прежний кодек.
+find_package(Boost REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+foreach(client IN ITEMS chat_client chat_client_posix)
+    add_executable(${client} client/main.cpp client/connection.cpp)
+    target_link_libraries(${client} PRIVATE chat_protocol chat_warnings Threads::Threads)
+    add_test(NAME ${client}_network
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py $<TARGET_FILE:${client}>)
+    set_tests_properties(${client}_network PROPERTIES LABELS network TIMEOUT 40)
+endforeach()
+target_link_libraries(chat_client PRIVATE Boost::headers)
+target_compile_definitions(chat_client_posix PRIVATE CLIENT_POSIX)
+
 add_executable(chat_tests
     tests/test_protocol.cpp
     tests/test_message.cpp
