@@ -673,11 +673,11 @@ ctest --test-dir build-tsan -L concurrency
 
 Заказчик передаёт двоичное тело из stdin. Воркер ждёт задачу, пишет её в stdout и подтверждает получение после успешной записи.
 
-Для сборки нужны заголовки Boost.Asio, для сетевых тестов — Python 3 со стандартной библиотекой. В каталоге проекта выполните
+Сетевые тесты на C++23 используют GoogleTest и локальный сервер Boost.Asio. Сборка тестовой цели также собирает обе версии клиента. В каталоге проекта выполните
 
 ```bash
 cmake -S . -B build
-cmake --build build --target taskq_client taskq_client_posix
+cmake --build build --target taskq_network_tests
 ctest --test-dir build -L network --output-on-failure
 ```
 

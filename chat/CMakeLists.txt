@@ -122,13 +122,9 @@ enable_testing()
 
 # Этап 14. Две реализации транспорта, одна программа и прежний кодек.
 find_package(Boost REQUIRED)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 foreach(client IN ITEMS chat_client chat_client_posix)
     add_executable(${client} client/main.cpp client/connection.cpp)
     target_link_libraries(${client} PRIVATE chat_protocol chat_warnings Threads::Threads)
-    add_test(NAME ${client}_network
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/network.py $<TARGET_FILE:${client}>)
-    set_tests_properties(${client}_network PROPERTIES LABELS network TIMEOUT 40)
 endforeach()
 target_link_libraries(chat_client PRIVATE Boost::headers)
 target_compile_definitions(chat_client_posix PRIVATE CLIENT_POSIX)
@@ -292,6 +288,16 @@ if(CHAT_KAFKA)
 endif()
 
 include(GoogleTest)
+
+# Сервер на loopback запускает обе программы как отдельные процессы.
+add_executable(chat_network_tests tests/test_network.cpp)
+target_link_libraries(chat_network_tests PRIVATE Boost::headers Threads::Threads chat_warnings GTest::gtest_main)
+target_compile_definitions(chat_network_tests PRIVATE
+    ASIO_CLIENT="$<TARGET_FILE:chat_client>"
+    POSIX_CLIENT="$<TARGET_FILE:chat_client_posix>")
+add_dependencies(chat_network_tests chat_client chat_client_posix)
+gtest_discover_tests(chat_network_tests NO_PRETTY_VALUES PROPERTIES LABELS network TIMEOUT 12)
+
 gtest_discover_tests(chat_tests)
 gtest_discover_tests(chat_alloc_tests)
 gtest_discover_tests(chat_integration_tests PROPERTIES LABELS integration)

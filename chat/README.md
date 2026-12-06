@@ -648,11 +648,11 @@ ctest --test-dir build-tsan -L concurrency
 
 Клиент регистрируется в IRC, читает сообщения в отдельном потоке и восстанавливает ввод при получении чужой реплики.
 
-Для сборки нужны заголовки Boost.Asio, для сетевых тестов — Python 3 со стандартной библиотекой. В каталоге проекта выполните
+Сетевые тесты на C++23 используют GoogleTest и локальный сервер Boost.Asio. Сборка тестовой цели также собирает обе версии клиента. В каталоге проекта выполните
 
 ```bash
 cmake -S . -B build
-cmake --build build --target chat_client chat_client_posix
+cmake --build build --target chat_network_tests
 ctest --test-dir build -L network --output-on-failure
 ```
 

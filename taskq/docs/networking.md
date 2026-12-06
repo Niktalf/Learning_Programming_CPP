@@ -42,7 +42,19 @@ strace -o /tmp/worker.trace -e trace=network,close,epoll_wait,poll,ioctl ./build
 Из другого терминала отправьте последовательность байтов 00…ff, повторённую 200 раз. После завершения воркера сравните файлы.
 
 ```bash
-python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 200)' > /tmp/job.bin
+c++ -std=c++23 -x c++ -o /tmp/taskq_sample - <<'CPP'
+#include <iostream>
+
+int main() {
+    for (int repeat = 0; repeat < 200; ++repeat) {
+        for (int byte = 0; byte < 256; ++byte) {
+            std::cout.put(static_cast<char>(byte));
+        }
+    }
+    return std::cout.flush() ? 0 : 1;
+}
+CPP
+/tmp/taskq_sample > /tmp/job.bin
 ./build/taskq_client 127.0.0.1 11300 producer < /tmp/job.bin
 cmp /tmp/job.bin /tmp/received.bin
 ```
@@ -72,11 +84,11 @@ cmp /tmp/job.bin /tmp/received.bin
 
 ## Домашнее задание
 
-В [тестах](../tests/network.py) сервер ждёт вдвое дольше таймаута воркера, затем по байту выдаёт кадр с нулём и CRLF внутри тела. Второй сценарий закрывает запись сразу после заголовка и проверяет `protocol: truncated frame` и отсутствие delete. Третий оставляет соединение открытым после первого байта тела и проверяет `read: timeout`.
+В [тестах](../tests/test_network.cpp) сервер ждёт вдвое дольше таймаута воркера, затем по байту выдаёт кадр с нулём и CRLF внутри тела. Второй сценарий закрывает запись сразу после заголовка и проверяет `protocol: truncated frame` и отсутствие delete. Третий оставляет соединение открытым после первого байта тела и проверяет `read: timeout`.
 
 ## Как проверить таймаут подключения
 
-В [сетевых тестах](../tests/network.py) есть два разных опыта на loopback Linux. В первом сокет занимает порт без listen, и клиент получает отказ. Во втором тест открывает listen(0) и занимает очередь соединением, которое сервер не забирает через accept. Следующий клиент с лимитом 200 мс завершает попытку с `connect: timeout`. Внешний предел времени теста страхует от зависания самого процесса. Оба опыта проходят для обеих реализаций.
+[Тестовый сервер](../tests/network_server.hpp) принимает соединения на свободном порту. GoogleTest запускает каждый сценарий дважды, для клиентов Asio и POSIX. В [сетевых тестах](../tests/test_network.cpp) есть два разных опыта на loopback Linux. В первом сокет занимает порт без listen, и клиент получает отказ. Во втором тест открывает listen(0) и занимает очередь соединением, которое сервер не забирает через accept. Следующий клиент с лимитом 200 мс завершает попытку с `connect: timeout`. Внешний предел времени теста страхует от зависания самого процесса. Оба опыта проходят для обеих реализаций.
 
 ```bash
 ctest --test-dir build -L network --output-on-failure
