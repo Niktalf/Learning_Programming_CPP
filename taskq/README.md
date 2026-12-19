@@ -1,4 +1,4 @@
-# TASKQ — эталонная реализация, этапы 1–10
+# TASKQ — эталонная реализация, этапы 1–13
 
 Этап 1 — каркас проекта и доменный тип значения: правило нуля, правило пяти на
 учебном классе, хранилище-заглушка, обход с лямбдой, тесты со счётчиками
@@ -659,4 +659,12 @@ ctest --test-dir build-tsan -L concurrency     # 100000 задач из 8 пот
 ```bash
 ctest --test-dir build-tsan -L concurrency
 ./build-release/taskq_bench_lockfree
+```
+
+## Этап 13. Протокол на бумаге и кодек в памяти
+
+[Спецификация beanstalkd](docs/PROTOCOL.md) задаёт формат обмена. В конце есть разбор записанного диалога. [Кодек](protocol/src/protocol.cpp) принимает буфер; [тесты](tests/test_protocol.cpp) передают ему байты с разными границами фрагментов. Запуск после сборки:
+
+```bash
+./build/taskq_tests --gtest_filter='Beanstalk.*'
 ```

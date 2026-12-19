@@ -114,8 +114,14 @@ if(KVS_KAFKA)
     target_link_libraries(kvs_tail PRIVATE kvs_infrastructure lab::kafka kvs_warnings)
 endif()
 
+# Этап 13: кодек работает только с буфером и стандартной библиотекой.
+add_library(kvs_protocol protocol/src/protocol.cpp)
+target_include_directories(kvs_protocol PUBLIC protocol/include)
+target_link_libraries(kvs_protocol PRIVATE kvs_warnings)
+
 enable_testing()
 add_executable(kvs_tests
+    tests/test_protocol.cpp
     tests/test_value.cpp
     tests/test_owning_buffer.cpp
     tests/test_store.cpp
@@ -151,7 +157,7 @@ add_executable(kvs_tests
     tests/test_expiry.cpp
     tests/test_sharding.cpp)
 target_include_directories(kvs_tests PRIVATE tools tests)
-target_link_libraries(kvs_tests PRIVATE kvs_core kvs_warnings GTest::gtest_main)
+target_link_libraries(kvs_tests PRIVATE kvs_protocol kvs_core kvs_warnings GTest::gtest_main)
 
 # Этап 9: тесты, которым нужна файловая система, — отдельно. Модульные
 # тесты (kvs_tests) не пишут файлов и не смотрят на часы: журнал и часы —
